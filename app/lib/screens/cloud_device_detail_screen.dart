@@ -1,11 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:medidor_humedad/models/cloud_device.dart';
 import 'package:medidor_humedad/models/reading.dart';
-import 'package:medidor_humedad/screens/automation_screen.dart';
 import 'package:medidor_humedad/services/app_settings.dart';
 import 'package:medidor_humedad/services/auth_service.dart';
 import 'package:medidor_humedad/services/automation_service.dart';
-import 'package:medidor_humedad/services/ble_device_service.dart';
+import 'package:medidor_humedad/services/ble_live_store.dart';
 import 'package:medidor_humedad/services/cloud_service.dart';
 import 'package:medidor_humedad/services/csv_export.dart';
 import 'package:medidor_humedad/services/infiltration.dart';
@@ -29,7 +28,6 @@ class _CloudDeviceDetailScreenState extends State<CloudDeviceDetailScreen> {
   bool _exporting = false;
   bool _savingInterval = false;
   bool _seedingDemo = false;
-  bool _togglingValve = false;
   int? _interval;
   final _otaUrlController = TextEditingController();
   final _otaVersionController = TextEditingController();
@@ -194,13 +192,6 @@ class _CloudDeviceDetailScreenState extends State<CloudDeviceDetailScreen> {
     setState(() => _device = dev);
   }
 
-  Future<void> _openAutomation() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => AutomationScreen(device: _device)),
-    );
-    await _runAutomationCheck();
-  }
-
   Future<void> _seedDemo() async {
     setState(() => _seedingDemo = true);
     try {
@@ -303,9 +294,7 @@ class _CloudDeviceDetailScreenState extends State<CloudDeviceDetailScreen> {
           ],
           _statusCard(d, suffix),
           const SizedBox(height: 16),
-          _automationCard(d),
-          const SizedBox(height: 16),
-          _manualIrrigationCard(d),
+          _liveBanner(),
           const SizedBox(height: 16),
           _intervalCard(d),
           if (_canManage(d)) ...[
@@ -331,6 +320,17 @@ class _CloudDeviceDetailScreenState extends State<CloudDeviceDetailScreen> {
                     style: const TextStyle(color: Colors.orange));
               }
               final readings = snapshot.data ?? [];
+              if (readings.isEmpty) {
+                return const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Este nodo aún no ha reportado lecturas a la nube '
+                    '(necesita WiFi). Conectá el nodo por Bluetooth para '
+                    'ver la lectura real en vivo en la tarjeta de arriba.',
+                    style: TextStyle(color: Colors.grey),
+                  ),
+                );
+              }
               Reading? latestProfile;
               for (final reading in readings.reversed) {
                 if (reading.hasSoilProfile) {
@@ -463,6 +463,69 @@ class _CloudDeviceDetailScreenState extends State<CloudDeviceDetailScreen> {
     );
   }
 
+  Widget _liveBanner() {
+    return ValueListenableBuilder<Reading?>(
+      valueListenable: BleLiveStore.instance.live,
+      builder: (context, live, _) {
+        final name = BleLiveStore.instance.deviceName.value;
+        if (live == null) {
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: const [
+                  Icon(Icons.bluetooth_searching, color: Colors.grey),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Sin lectura en vivo. Conectá tu nodo por Bluetooth '
+                      'para ver el dato real del sensor.',
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+        return Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Icon(Icons.sensors,
+                    color: Colors.blue,
+                    size: 28),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Lectura en vivo · ${name ?? 'Bluetooth'}',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Humedad ${live.humidity.toStringAsFixed(1)}%'
+                        '  (${_hhmm(live.timestamp.toLocal())} h)',
+                        style: const TextStyle(
+                            fontSize: 18, color: Colors.blue),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  String _hhmm(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
   Widget _statusCard(CloudDevice d, String suffix) {
     final hum = d.humidity;
     final temp = d.soilTemp;
@@ -537,130 +600,6 @@ class _CloudDeviceDetailScreenState extends State<CloudDeviceDetailScreen> {
         child: _ShareSheet(device: _device),
       ),
     );
-  }
-
-  Widget _automationCard(CloudDevice d) {
-    final state = d.automationState;
-    final (label, icon, color) = _automationInfo(state, d.valveState);
-    return Card(
-      child: ListTile(
-        leading: Icon(icon, color: color),
-        title: const Text('Automatización de riego'),
-        subtitle: Text(
-          d.automation.enabled
-              ? '$label · umbral ${d.automation.threshold}%'
-              : 'Desactivada · toca para configurar',
-        ),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: _openAutomation,
-      ),
-    );
-  }
-
-  Widget _manualIrrigationCard(CloudDevice d) {
-    final on = d.valveState == 'ON';
-    final canManage = _canManage(d);
-    return Card(
-      child: SwitchListTile(
-        secondary: Icon(
-          Icons.water_drop,
-          color: on ? Colors.green : Colors.grey,
-        ),
-        title: const Text('Riego manual'),
-        subtitle: Text(
-          _togglingValve
-              ? 'Enviando comando…'
-              : on
-                  ? 'Regando · toca para detener'
-                  : 'Apagado · toca para iniciar',
-        ),
-        value: on,
-        onChanged: (canManage && !_togglingValve)
-            ? (_) => _toggleManualIrrigation(!on)
-            : null,
-      ),
-    );
-  }
-
-  Future<void> _toggleManualIrrigation(bool on) async {
-    if (on) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          icon: const Icon(Icons.water_drop, color: Colors.blue, size: 40),
-          title: const Text('Iniciar riego'),
-          content: const Text(
-            'Se ordena al nodo por Bluetooth si está cerca; si no, '
-            'aplicará en su próximo ciclo de nube.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Regar'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-    setState(() => _togglingValve = true);
-    final bleOk = await BleDeviceService()
-        .sendValveByMac(_device.deviceId, on);
-    try {
-      await CloudService.instance
-          .setValveCommand(_device.deviceId, on ? 'ON' : 'OFF', 'manual');
-      // Sincroniza automationStatus para que el switch (y el resto de la app)
-      // reflejen el comando manual sin esperar a que corra la automatización.
-      await CloudService.instance.updateAutomationStatus(
-        _device.deviceId,
-        state: on ? 'irrigating' : 'idle',
-        reason: on ? 'Riego manual iniciado' : 'Riego manual detenido',
-        valveState: on ? 'ON' : 'OFF',
-      );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            bleOk
-                ? (on ? 'Válvula abierta por Bluetooth' : 'Válvula cerrada por Bluetooth')
-                : (on ? 'Comando de riego enviado' : 'Riego detenido'),
-          ),
-        ),
-      );
-      await _refreshDevice();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $e')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _togglingValve = false);
-    }
-  }
-
-  (String, IconData, Color) _automationInfo(String? state, String? valve) {
-    if (valve == 'ON') return ('Regando', Icons.water_drop, Colors.green);
-    switch (state) {
-      case AutomationService.stateIrrigating:
-        return ('Regando', Icons.water_drop, Colors.green);
-      case AutomationService.stateRainPaused:
-        return ('Pausado por lluvia', Icons.beach_access_outlined, Colors.blue);
-      case AutomationService.stateOutsideWindow:
-        return ('Fuera del horario', Icons.schedule, Colors.orange);
-      case AutomationService.stateCooldown:
-        return ('Anti-rebote', Icons.timer_outlined, Colors.orange);
-      case AutomationService.stateDisabled:
-        return ('Desactivada', Icons.power_settings_new, Colors.grey);
-      case AutomationService.stateIdle:
-        return ('Esperando…', Icons.pause_circle_outline, Colors.teal);
-      default:
-        return ('Esperando…', Icons.pause_circle_outline, Colors.teal);
-    }
   }
 
   Widget _intervalCard(CloudDevice d) {

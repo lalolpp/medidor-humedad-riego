@@ -6,9 +6,12 @@ import 'package:medidor_humedad/models/reading.dart';
 import 'package:medidor_humedad/services/app_firebase.dart';
 import 'package:medidor_humedad/services/auth_service.dart';
 import 'package:medidor_humedad/services/autonomy.dart';
+import 'package:medidor_humedad/services/ble_connection_manager.dart';
 import 'package:medidor_humedad/screens/settings_screen.dart';
 import 'package:medidor_humedad/services/cloud_service.dart';
+import 'package:medidor_humedad/services/device_history_cache.dart';
 import 'package:medidor_humedad/services/device_service.dart';
+import 'package:medidor_humedad/services/csv_exporter_io.dart' as csv;
 import 'package:medidor_humedad/services/nodo_connection.dart';
 import 'package:medidor_humedad/widgets/humidity_chart.dart';
 
@@ -27,10 +30,12 @@ class DeviceDetailScreen extends StatefulWidget {
 }
 
 class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
-  NodoConnection? _conn;
+  /// En demo la conexión es local y se cierra al salir. En hardware real la
+  /// conexión vive en [BleConnectionManager] y persiste al navegar.
+  NodoConnection? _demoConn;
   StreamSubscription<Reading?>? _liveSub;
 
-  bool _connecting = true;
+  bool _connecting = false;
   bool _busy = false;
   String _error = '';
 
@@ -40,34 +45,80 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
   String _autonomy = '—';
   BatteryInfo? _battery;
   int? _historyCount;
+  int? _totalInNode;
+  int _downloadProgress = 0;
+  bool _downloading = false;
   ConnectionStatus? _status;
-  bool? _valve;
+
+  bool get _isDemo => widget.service.isDemo;
+  NodoConnection? get _conn =>
+      _isDemo ? _demoConn : BleConnectionManager.instance.conn;
 
   @override
   void initState() {
     super.initState();
+    if (!_isDemo) {
+      BleConnectionManager.instance.connected.addListener(_onBtStateChanged);
+    }
+    _restoreCachedHistory();
     _connect();
+  }
+
+  /// Al abrir la pantalla carga el historial previamente descargado/caceteado
+  /// del nodo, para que la información persista entre sesiones.
+  Future<void> _restoreCachedHistory() async {
+    final cached = await DeviceHistoryCache.instance.loadAll(widget.device.id);
+    if (!mounted || cached.isEmpty) return;
+    setState(() {
+      _history = cached;
+      _historyCount = cached.length;
+    });
   }
 
   @override
   void dispose() {
+    BleConnectionManager.instance.connected.removeListener(_onBtStateChanged);
     _liveSub?.cancel();
-    _conn?.close();
+    if (_isDemo) _demoConn?.close();
     super.dispose();
   }
 
+  void _onBtStateChanged() {
+    if (_isDemo || !mounted) return;
+    if (BleConnectionManager.instance.connected.value) return;
+    setState(() {
+      if (_error.isEmpty) _error = 'Bluetooth desconectado (fuera de alcance).';
+      _latest = null;
+      _history = [];
+      _status = null;
+    });
+  }
+
   Future<void> _connect() async {
+    if (_connecting) return;
     setState(() {
       _connecting = true;
       _error = '';
     });
     try {
-      final conn = await widget.service.connect(widget.device);
+      final NodoConnection conn;
+      if (_isDemo) {
+        conn = await widget.service.connect(widget.device);
+        _demoConn = conn;
+      } else {
+        final mgr = BleConnectionManager.instance;
+        if (!mgr.isConnected) {
+          await mgr.connect(widget.service, widget.device);
+        }
+        final shared = mgr.conn;
+        if (shared == null) throw Exception('Sin conexión');
+        conn = shared;
+      }
       if (!mounted) {
-        await conn.close();
+        if (_isDemo) await conn.close();
         return;
       }
-      _conn = conn;
+      _liveSub?.cancel();
       _liveSub = conn.liveReadingStream.listen((reading) {
         if (reading != null && mounted) {
           setState(() {
@@ -75,6 +126,7 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
             _history.add(reading);
             if (_history.length > 300) _history.removeAt(0);
           });
+          unawaited(DeviceHistoryCache.instance.append(widget.device.id, reading));
         }
       });
       await _refreshAll();
@@ -87,6 +139,11 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
     }
   }
 
+  Future<void> _disconnect() async {
+    if (mounted) setState(() => _error = 'Dispositivo desconectado.');
+    await BleConnectionManager.instance.disconnect();
+  }
+
   Future<void> _refreshAll() async {
     final conn = _conn;
     if (conn == null) return;
@@ -96,10 +153,8 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
     final live = await conn.readLive();
     final count = await conn.readHistoryCount();
     ConnectionStatus? status;
-    bool? valve;
     try {
       status = await conn.readConnectionStatus();
-      valve = await conn.readValve();
     } catch (_) {}
     if (!mounted) return;
     setState(() {
@@ -107,7 +162,6 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
       _autonomy = autonomy;
       _battery = battery;
       _status = status;
-      _valve = valve;
       if (live != null) {
         _latest = live;
         if (_history.isEmpty || _history.last.timestamp != live.timestamp) {
@@ -193,16 +247,43 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
   Future<void> _downloadHistory() async {
     final conn = _conn;
     if (conn == null) return;
-    setState(() => _busy = true);
+    final total = await conn.readHistoryCount();
+    if (!mounted) return;
+    setState(() {
+      _downloading = true;
+      _totalInNode = total > 0 ? total : null;
+      _downloadProgress = 0;
+      _busy = true;
+    });
     try {
-      final history = await conn.readHistory();
+      final downloaded = await conn.readHistory(
+        onProgress: (received) {
+          if (mounted) setState(() => _downloadProgress = received);
+        },
+      );
+      if (!mounted) return;
+
+      // Fusiona lo descargado del nodo con lo que ya estaba en caché local Y
+      // lo acumulado en memoria. Asi la descarga nunca deja en 0 ni pierde
+      // las lecturas en vivo recibidas mientras estaba abierta la pantalla.
+      final existing = await DeviceHistoryCache.instance.loadAll(widget.device.id);
+      final merged = DeviceHistoryCache.mergeByTimestamp([
+        ...downloaded,
+        ..._history,
+      ], existing);
+      await DeviceHistoryCache.instance.saveAll(widget.device.id, merged);
       if (!mounted) return;
       setState(() {
-        _history = history;
-        _historyCount = history.length;
+        _history = merged;
+        _historyCount = merged.length;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Historial descargado: ${history.length} lecturas')),
+        SnackBar(
+          content: downloaded.isEmpty
+              ? const Text('El nodo no tiene lecturas almacenadas (queda lo descargado antes).')
+              : Text('Historial descargado: ${downloaded.length} lecturas (${merged.length} en total)'),
+          duration: const Duration(seconds: 4),
+        ),
       );
     } catch (e) {
       if (mounted) {
@@ -211,7 +292,12 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() {
+        _downloading = false;
+        _downloadProgress = 0;
+        _totalInNode = null;
+        _busy = false;
+      });
     }
   }
 
@@ -256,6 +342,17 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
             onPressed: _connecting || _busy ? null : _refreshAll,
             icon: const Icon(Icons.refresh),
           ),
+          if (!_isDemo)
+            ValueListenableBuilder<bool>(
+              valueListenable: BleConnectionManager.instance.connected,
+              builder: (context, on, _) => on
+                  ? IconButton(
+                      tooltip: 'Desconectar Bluetooth',
+                      icon: const Icon(Icons.bluetooth_disabled),
+                      onPressed: _connecting || _busy ? null : _disconnect,
+                    )
+                  : const SizedBox.shrink(),
+            ),
         ],
       ),
       body: _connecting
@@ -296,10 +393,6 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
                     const SizedBox(height: 16),
                     _autonomyCard(context),
                     const SizedBox(height: 16),
-                    if (!widget.service.isDemo) ...[
-                      _valveCard(context),
-                      const SizedBox(height: 16),
-                    ],
                     _intervalCard(context),
                     const SizedBox(height: 16),
                     _historyCard(context),
@@ -437,72 +530,6 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
         ),
       ),
     );
-  }
-
-  Widget _valveCard(BuildContext context) {
-    final on = _valve == true;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
-          children: [
-            Icon(
-              on ? Icons.gesture : Icons.gesture_outlined,
-              color: on ? Colors.green.shade800 : Colors.grey,
-              size: 28,
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Válvula de riego',
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    on ? 'Electroválvula ABIERTA' : 'Electroválvula cerrada',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: on ? Colors.green.shade800 : Colors.grey,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Switch(
-              value: on,
-              onChanged: _busy || _valve == null ? null : (value) => _setValve(value),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _setValve(bool on) async {
-    final conn = _conn;
-    if (conn == null || _busy) return;
-    setState(() => _busy = true);
-    try {
-      await conn.setValve(on);
-      if (!mounted) return;
-      setState(() => _valve = on);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(on ? 'Electroválvula abierta por Bluetooth' : 'Electroválvula cerrada'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('No se pudo controlar la válvula: $e')),
-      );
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
   }
 
   Future<void> _openWifiConfig() async {
@@ -652,17 +679,157 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
 
   Widget _historyCard(BuildContext context) {
     return Card(
-      child: ListTile(
-        leading: const Icon(Icons.history, size: 32),
-        title: const Text('Historial'),
-        subtitle: Text(
-          _historyCount != null
-              ? '$_historyCount lecturas almacenadas en el nodo'
-              : 'Descarga el historial local del nodo',
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.history, size: 24),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _historyCount != null
+                        ? '$_historyCount lecturas en el nodo'
+                        : 'Descarga el historial del nodo',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+                if (_history.isNotEmpty)
+                  Text(
+                    '${_history.length} en la app',
+                    style: const TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
+              ],
+            ),
+            if (_history.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 160,
+                child: HumidityChart(readings: _history),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (_downloading) ...[
+              if (_totalInNode != null && _totalInNode! > 0) ...[
+                LinearProgressIndicator(
+                  value: _downloadProgress / _totalInNode!,
+                  minHeight: 4,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Descargando... $_downloadProgress / $_totalInNode lecturas',
+                  style: const TextStyle(color: Colors.grey, fontSize: 12),
+                ),
+              ] else ...[
+                const LinearProgressIndicator(minHeight: 4),
+                const SizedBox(height: 4),
+                const Text(
+                  'Descargando historial del nodo...',
+                  style: TextStyle(color: Colors.grey, fontSize: 12),
+                ),
+              ],
+              const SizedBox(height: 4),
+            ],
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _busy ? null : _downloadHistory,
+                    icon: _downloading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.download),
+                    label: Text(_downloading ? 'Descargando...' : 'Descargar del nodo'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _busy || _history.isEmpty ? null : _exportCsv,
+                    icon: const Icon(Icons.ios_share),
+                    label: const Text('Exportar CSV'),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
-        trailing: const Icon(Icons.download),
-        onTap: _busy ? null : _downloadHistory,
       ),
     );
+  }
+
+  Future<void> _exportCsv() async {
+    if (!mounted) return;
+    final controller = TextEditingController(
+      text: 'historial_${widget.device.name}',
+    );
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Nombre del archivo'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Se compartirá el archivo CSV para que elijas dónde guardarlo.',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                suffixText: '.csv',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+            child: const Text('Exportar'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (name == null || name.isEmpty) return;
+    final filename = name.endsWith('.csv') ? name : '$name.csv';
+    try {
+      await csv.saveCsv(_buildCsv(_history), filename);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo exportar: $e')),
+        );
+      }
+    }
+  }
+
+  String _buildCsv(List<Reading> readings) {
+    final buf = StringBuffer();
+    buf.writeln('timestamp,humedad,temperatura_suelo,bateria_v,bateria_pct,rssi');
+    for (final r in readings) {
+      buf.writeln(
+        '${r.timestamp.toIso8601String()},'
+        '${r.humidity.toStringAsFixed(1)},'
+        '${r.soilTemp.isNaN ? '' : r.soilTemp.toStringAsFixed(1)},'
+        '${r.batteryVoltage.toStringAsFixed(2)},'
+        '${(r.batteryLevel * 100).toStringAsFixed(0)},'
+        '${r.rssi}',
+      );
+    }
+    return buf.toString();
   }
 }

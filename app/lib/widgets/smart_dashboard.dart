@@ -15,13 +15,15 @@ import 'package:medidor_humedad/screens/settings_screen.dart';
 import 'package:medidor_humedad/services/app_settings.dart';
 import 'package:medidor_humedad/services/auth_service.dart';
 import 'package:medidor_humedad/services/automation_service.dart';
+import 'package:medidor_humedad/services/device_history_cache.dart';
+import 'package:medidor_humedad/services/ble_connection_manager.dart';
+import 'package:medidor_humedad/services/ble_live_store.dart';
 import 'package:medidor_humedad/services/cloud_service.dart';
 import 'package:medidor_humedad/services/local_notifications.dart';
-import 'package:medidor_humedad/services/location_service.dart';
 import 'package:medidor_humedad/services/offline_cache.dart';
-import 'package:medidor_humedad/services/weather_service.dart';
 import 'package:medidor_humedad/widgets/dashboard_alerts.dart';
 import 'package:medidor_humedad/widgets/dashboard_charts.dart';
+import 'package:medidor_humedad/widgets/metrics_chart.dart';
 import 'package:medidor_humedad/widgets/signal_bars.dart';
 
 // ---- Paleta oscura del dashboard (identidad Gamalier) -----------------------
@@ -111,7 +113,6 @@ class _SmartDashboardState extends State<SmartDashboard> {
   Timer? _clock;
 
   final _secDashboard = GlobalKey();
-  final _secSectores = GlobalKey();
   final _secEstaciones = GlobalKey();
   final _secHistorial = GlobalKey();
   final _secAlertas = GlobalKey();
@@ -194,6 +195,10 @@ class _SmartDashboardState extends State<SmartDashboard> {
       ];
     }
     final cropById = {for (final c in crops) c.id: c};
+
+    // Las sondas de demostración quedaron fuera del dashboard: no son hardware
+    // real y distorsionan los conteos, estaciones y sectores.
+    devices = devices.where((d) => !d.isDemo).toList();
 
     final bundles = <_Bundle>[];
     for (final f in fields) {
@@ -336,8 +341,22 @@ class _SmartDashboardState extends State<SmartDashboard> {
   }
 
   Future<_HistoryResult> _loadHistory(_LoadResult r, int days) async {
-    final all =
-        [...r.bundles.expand((b) => b.devices), ...r.unassigned];
+    final all = <CloudDevice>[
+      ...r.bundles.expand((b) => b.devices),
+      ...r.unassigned,
+    ];
+
+    // El nodo conectado por Bluetooth puede no estar en la nube: se agrega
+    // para que su historial (descargado/cacheteado) entre al gráfico histórico.
+    final bleId = BleConnectionManager.instance.connectedDeviceId;
+    if (bleId != null && !all.any((d) => d.deviceId == bleId)) {
+      all.add(CloudDevice(
+        deviceId: bleId,
+        name: BleConnectionManager.instance.deviceName.value ?? 'Nodo BT',
+        owner: '',
+      ));
+    }
+
     if (all.isEmpty) {
       return const _HistoryResult([], double.nan, {}, {});
     }
@@ -349,8 +368,12 @@ class _SmartDashboardState extends State<SmartDashboard> {
             // 600 puntos bastan para el promedio diario (30 días × ~20/día);
             // antes eran 3000 por dispositivo en cada carga y quemaba cuota.
             .readingsFor(d.deviceId, from: from, to: now, limit: 600)
-            .then<List<Reading>>((list) => list)
-            .catchError((_) => <Reading>[]),
+            // Si la nube no tiene lecturas (nodo sin WiFi), el historial se
+            // grafica desde la caché local bajada por Bluetooth.
+            .then<List<Reading>>((list) async => list.isNotEmpty
+                ? list
+                : _cachedWindow(d.deviceId, from, now))
+            .catchError((_) => _cachedWindow(d.deviceId, from, now)),
     ]);
 
     // Promedio diario por dispositivo y luego promedio global por día.
@@ -399,6 +422,12 @@ class _SmartDashboardState extends State<SmartDashboard> {
     final l = v.toList();
     if (l.isEmpty) return double.nan;
     return l.reduce((a, b) => a + b) / l.length;
+  }
+
+  /// Lee la caché local del historial BLE y filtra por la ventana [from]→[to].
+  static Future<List<Reading>> _cachedWindow(
+      String deviceId, DateTime from, DateTime to) {
+    return DeviceHistoryCache.instance.loadWindow(deviceId, from, to);
   }
 
   Future<void> _seed() async {
@@ -574,6 +603,8 @@ class _SmartDashboardState extends State<SmartDashboard> {
 
   Widget _dashboard(_LoadResult result) {
     final stats = _computeStats(result);
+    BleLiveStore.instance.lowHumidityThreshold =
+        _liveThresholdFrom(stats, BleLiveStore.instance.assignedSectorNumber);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -586,14 +617,8 @@ class _SmartDashboardState extends State<SmartDashboard> {
         _kpiRow(stats),
         _bottomStats(stats),
         _rangeRow(stats, onAdd: _addingSector ? null : () => _addEmptySector(result)),
-        _sectionLabel('Resumen por sector', Icons.grid_view_outlined, _secSectores),
-        _sectorTable(result, stats),
         _sectionLabel('Historial de humedad', Icons.show_chart, _secHistorial),
         _historyCard(result),
-        _sectionLabel('Ambiente y cultivo', Icons.eco_outlined, null),
-        _ambientAndCrop(result),
-        _sectionLabel('Estado del sistema', Icons.monitor_heart_outlined, null),
-        _systemStatus(result),
         _sectionLabel('Estaciones del predio', Icons.sensors, _secEstaciones),
         _stationsGrid(result),
         _sectionLabel('Alertas recientes', Icons.notifications_outlined, _secAlertas),
@@ -661,7 +686,7 @@ class _SmartDashboardState extends State<SmartDashboard> {
               ),
               const SizedBox(height: 2),
               const Text(
-                'Resumen general del predio · riego tecnificado inteligente',
+                'Resumen general del predio · humedad del suelo',
                 style: TextStyle(fontSize: 13, color: kText2),
               ),
             ],
@@ -895,21 +920,18 @@ class _SmartDashboardState extends State<SmartDashboard> {
   Widget _menuChips(_LoadResult result) {
     const labels = <String>[
       'Dashboard',
-      'Sectores',
       'Estaciones',
       'Historial',
       'Alertas',
     ];
     const icons = <IconData>[
       Icons.dashboard_outlined,
-      Icons.grid_view_outlined,
       Icons.sensors,
       Icons.show_chart,
       Icons.notifications_outlined,
     ];
     final keys = [
       _secDashboard,
-      _secSectores,
       _secEstaciones,
       _secHistorial,
       _secAlertas,
@@ -948,10 +970,60 @@ class _SmartDashboardState extends State<SmartDashboard> {
                 onPressed: () => _openPlan(result),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ValueListenableBuilder<bool>(
+                valueListenable: BleConnectionManager.instance.connected,
+                builder: (context, on, _) {
+                  final name =
+                      BleConnectionManager.instance.deviceName.value;
+                  return ActionChip(
+                    avatar: Icon(
+                      on ? Icons.bluetooth_connected : Icons.bluetooth,
+                      size: 16,
+                      color: on ? kGreen : kText3,
+                    ),
+                    label: Text(
+                      on ? (name ?? 'Bluetooth') : 'Bluetooth',
+                      style: TextStyle(
+                          color: on ? kGreen : kText3, fontSize: 12),
+                    ),
+                    backgroundColor: kCard,
+                    side: BorderSide(
+                        color: on ? kGreen.withValues(alpha: 0.6) : kBorder),
+                    onPressed: on ? _confirmDisconnectBt : null,
+                  );
+                },
+              ),
+            ),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _confirmDisconnectBt() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Desconectar Bluetooth'),
+        content: const Text(
+          'Se corta la conexión con el nodo y se deja de recibir la lectura '
+          'en vivo.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Desconectar'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await BleConnectionManager.instance.disconnect();
   }
 
   void _openPlan(_LoadResult result) {
@@ -1060,6 +1132,8 @@ class _SmartDashboardState extends State<SmartDashboard> {
             children: [
               _kpiCard(w, Icons.water_drop_outlined, kBlue, 'Humedad promedio',
                   s.avgHum.isNaN ? '—' : '${s.avgHum.toStringAsFixed(1)}%',
+                  onTap: () => _openKpiDetail('Humedad promedio',
+                      Icons.water_drop_outlined, kBlue, _kpiHumidityItems(s)),
                   child: _progressBar(
                       s.avgHum.isNaN ? 0 : s.avgHum / 100,
                       kBlue,
@@ -1069,6 +1143,8 @@ class _SmartDashboardState extends State<SmartDashboard> {
                   maxTemp.isEmpty
                       ? '—'
                       : '${AppSettings.toDisplay(_mean(maxTemp)).toStringAsFixed(1)}${AppSettings.unitSuffix()}',
+                  onTap: () => _openKpiDetail('Temperatura del suelo',
+                      Icons.thermostat_outlined, kOrange, _kpiTempItems(s)),
                   child: Text(
                     'Ambiente: ${avgAmbient.isNaN ? '—' : '${AppSettings.toDisplay(avgAmbient).toStringAsFixed(0)}${AppSettings.unitSuffix()}'}',
                     style: const TextStyle(fontSize: 11, color: kText2),
@@ -1076,6 +1152,8 @@ class _SmartDashboardState extends State<SmartDashboard> {
               _kpiCard(
                   w, Icons.sensors, kGreen, 'Sensores activos',
                   '${s.active}/${s.total}',
+                  onTap: () => _openKpiDetail('Sensores activos',
+                      Icons.sensors, kGreen, _kpiActiveItems(s)),
                   child: _progressBar(
                       s.total == 0 ? 0 : s.active / s.total, kGreen,
                       '${s.total == 0 ? 0 : (s.active * 100 / s.total).round()}% operativo')),
@@ -1085,6 +1163,8 @@ class _SmartDashboardState extends State<SmartDashboard> {
                   kRed,
                   'Sector más seco',
                   s.driest == null ? '—' : s.driest!.sector.name,
+                  onTap: () => _openKpiDetail('Sector más seco', Icons.emergency,
+                      kRed, _kpiDriestItems(s)),
                   child: s.driest == null
                       ? const Text('Sin datos',
                           style: TextStyle(fontSize: 11, color: kText2))
@@ -1142,8 +1222,10 @@ class _SmartDashboardState extends State<SmartDashboard> {
 
   Widget _kpiCard(
       double w, IconData icon, Color color, String label, String value,
-      {Widget? child}) {
-    return Container(
+      {Widget? child, VoidCallback? onTap}) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
       width: w,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -1194,7 +1276,217 @@ class _SmartDashboardState extends State<SmartDashboard> {
           ?child,
         ],
       ),
+      ),
     );
+  }
+
+  // ---- Detalle de KPIs (bottom sheet) ----------------------------------------
+
+  void _openKpiDetail(
+      String title, IconData icon, Color color, List<Widget> items) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kCard,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.55,
+        minChildSize: 0.35,
+        maxChildSize: 0.9,
+        builder: (context, scrollController) => Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 8, 8),
+              child: Row(
+                children: [
+                  Icon(icon, color: color, size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: kText),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close, color: kText2),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(color: kBorder, height: 1),
+            Expanded(
+              child: ListView(
+                controller: scrollController,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                children: items,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sheetRow(String label, String value, {Color? valueColor}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Expanded(
+            child: Text(label,
+                style: const TextStyle(color: kText2, fontSize: 13)),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+                color: valueColor ?? kText,
+                fontSize: 13,
+                fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sheetEmpty(String message) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 24),
+      child: Center(
+        child: Text(message, style: const TextStyle(color: kText3)),
+      ),
+    );
+  }
+
+  bool _isDeviceActive(CloudDevice d, DateTime now) =>
+      d.isDemo ||
+      (d.lastReportAt != null &&
+          now.difference(d.lastReportAt!) < const Duration(hours: 6));
+
+  String _deviceStateLabel(CloudDevice d, DateTime now) {
+    final active = _isDeviceActive(d, now);
+    final batt = d.batteryLevel != null
+        ? ' · ${(d.batteryLevel! * 100).toStringAsFixed(0)}%'
+        : '';
+    return '${active ? 'Activo' : 'Inactivo'}$batt';
+  }
+
+  List<Widget> _kpiHumidityItems(_Stats s) {
+    final withData = s.sectorStats.where((e) => e.avgHum != null).toList()
+      ..sort((a, b) => b.avgHum!.compareTo(a.avgHum!));
+    return [
+      _sheetRow('Promedio general',
+          s.avgHum.isNaN ? '—' : '${s.avgHum.toStringAsFixed(1)}%'),
+      const Divider(color: kBorder, height: 16),
+      if (withData.isEmpty)
+        _sheetEmpty('Sin lecturas de humedad')
+      else
+        for (final e in withData)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5),
+            child: Row(
+              children: [
+                Container(
+                  width: 10,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    color: HumRanges.colors[
+                        e.rangeIdx.clamp(0, HumRanges.colors.length - 1)],
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${e.sector.name}${e.fieldName != null ? ' · ${e.fieldName}' : ''}',
+                    style: const TextStyle(color: kText, fontSize: 13),
+                  ),
+                ),
+                Text(
+                  '${e.avgHum!.toStringAsFixed(1)}%',
+                  style: const TextStyle(
+                      color: kText, fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+    ];
+  }
+
+  List<Widget> _kpiTempItems(_Stats s) {
+    final temps = s.all
+        .where((d) => d.soilTemp != null && !d.soilTemp!.isNaN)
+        .toList()
+      ..sort((a, b) => b.soilTemp!.compareTo(a.soilTemp!));
+    final avgT = temps.isEmpty
+        ? double.nan
+        : _mean(temps.map((d) => d.soilTemp!).toList());
+    return [
+      _sheetRow(
+          'Promedio del suelo',
+          avgT.isNaN
+              ? '—'
+              : '${AppSettings.toDisplay(avgT).toStringAsFixed(1)}${AppSettings.unitSuffix()}'),
+      const Divider(color: kBorder, height: 16),
+      if (temps.isEmpty)
+        _sheetEmpty('Sin lecturas de temperatura')
+      else
+        for (final d in temps)
+          _sheetRow(
+              d.name,
+              '${AppSettings.toDisplay(d.soilTemp!).toStringAsFixed(1)}${AppSettings.unitSuffix()}'),
+    ];
+  }
+
+  List<Widget> _kpiActiveItems(_Stats s) {
+    final now = DateTime.now();
+    final allOk = s.total > 0 && s.active == s.total;
+    return [
+      _sheetRow('Operativos', '${s.active}/${s.total}',
+          valueColor: allOk ? kGreen : kOrange),
+      const Divider(color: kBorder, height: 16),
+      if (s.all.isEmpty)
+        _sheetEmpty('Sin sensores registrados')
+      else
+        for (final d in s.all)
+          _sheetRow(d.name, _deviceStateLabel(d, now),
+              valueColor: _isDeviceActive(d, now) ? kGreen : kText3),
+    ];
+  }
+
+  List<Widget> _kpiDriestItems(_Stats s) {
+    final d = s.driest;
+    if (d == null) return [_sheetEmpty('Sin datos de sectores')];
+    final threshold = _irrigateBelow(d.sector, d.crop);
+    final devs = d.devices.where((x) => x.humidity != null).toList()
+      ..sort((a, b) => b.humidity!.compareTo(a.humidity!));
+    return [
+      _sheetRow('Sector', d.sector.name),
+      if (d.fieldName != null) _sheetRow('Campo', d.fieldName!),
+      _sheetRow('Humedad promedio',
+          d.avgHum == null ? '—' : '${d.avgHum!.toStringAsFixed(1)}%',
+          valueColor: d.statusColor),
+      _sheetRow('Estado', d.statusText, valueColor: d.statusColor),
+      _sheetRow('Umbral de riego', '< ${threshold.toStringAsFixed(0)}%'),
+      if (d.crop != null) _sheetRow('Cultivo', d.crop!.name),
+      const Divider(color: kBorder, height: 16),
+      if (devs.isEmpty)
+        _sheetEmpty('Sin lecturas de sondas')
+      else
+        for (final x in devs)
+          _sheetRow(
+            x.name,
+            '${x.humidity!.toStringAsFixed(1)}%',
+            valueColor: x.humidity! < threshold ? kRed : kText,
+          ),
+    ];
   }
 
   // ---- Indicadores inferiores ----------------------------------------------
@@ -1208,9 +1500,6 @@ class _SmartDashboardState extends State<SmartDashboard> {
     final maxH = sectorHums.isEmpty
         ? double.nan
         : sectorHums.reduce((a, b) => a > b ? a : b);
-    final needsWater =
-        s.sectorStats.where((e) => e.statusColor == kRed).length;
-    final lowest = _driestSector(s);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
@@ -1244,56 +1533,12 @@ class _SmartDashboardState extends State<SmartDashboard> {
                   },
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _miniStat(Icons.opacity, kBlue,
-                    'Riegos sugeridos hoy', '$needsWater'),
-              ),
             ],
           ),
           const SizedBox(height: 8),
-          FutureBuilder<_HistoryResult>(
-            future: _historyFuture,
-            builder: (context, snap) {
-              final h = snap.data;
-              return _nextRiegoCard(_computeRiego(lowest, h));
-            },
-          ),
         ],
       ),
     );
-  }
-
-  _SectorStat? _driestSector(_Stats s) {
-    _SectorStat? lowest;
-    for (final st in s.sectorStats) {
-      if (st.avgHum == null) continue;
-      if (lowest == null || st.avgHum! < lowest.avgHum!) lowest = st;
-    }
-    return lowest;
-  }
-
-  _NextRiego _computeRiego(_SectorStat? st, _HistoryResult? h) {
-    if (st == null || st.avgHum == null) return const _NextRiego(null, null);
-    final crop = st.crop;
-    final threshold = _irrigateBelow(st.sector, crop);
-    if (st.avgHum! < threshold) {
-      return _NextRiego(st.sector.name, null, needNow: true);
-    }
-    if (h == null) return _NextRiego(st.sector.name, null);
-    final target = threshold;
-    double? minHours;
-    for (final d in st.devices) {
-      final t = h.trend[d.deviceId];
-      if (t == null || t.prevHum == null) continue;
-      final slope = t.lastHum - t.prevHum!; // % por día
-      if (slope >= -0.001) continue; // no se está secando
-      final hours = ((t.lastHum - target) / (-slope)) * 24;
-      if (hours >= 0 && (minHours == null || hours < minHours)) {
-        minHours = hours;
-      }
-    }
-    return _NextRiego(st.sector.name, minHours);
   }
 
   Widget _miniStat(IconData icon, Color color, String label, String value) {
@@ -1328,69 +1573,23 @@ class _SmartDashboardState extends State<SmartDashboard> {
     );
   }
 
-  Widget _nextRiegoCard(_NextRiego riego) {
-    final when = riego.needNow
-        ? 'ahora'
-        : riego.hours == null
-            ? 'según tendencia'
-            : 'en ${riego.hours!.toStringAsFixed(1)} h';
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(colors: [kBlue, Color(0xFF2563EB)]),
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: const [
-          BoxShadow(color: Color(0x5538BDF8), blurRadius: 12),
-        ],
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.schedule, color: Colors.white),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Próximo riego sugerido',
-                  style: TextStyle(fontSize: 12, color: Color(0xFFE0F2FE)),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  riego.sector ?? '—',
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Text(
-            when,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.bold,
-              color: Colors.white,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   // ---- Rangos ---------------------------------------------------------------
 
   Widget _rangeRow(_Stats s, {VoidCallback? onAdd}) {
-    final counts = List.filled(5, 0);
-    for (final st in s.sectorStats) {
-      if (st.rangeIdx >= 0) counts[st.rangeIdx]++;
-    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-      child: Column(
+      child: ValueListenableBuilder<Reading?>(
+        valueListenable: BleLiveStore.instance.live,
+        builder: (context, live, _) {
+          final counts = List.filled(5, 0);
+          for (final st in s.sectorStats) {
+            final isLive = live != null &&
+                st.sector.number == BleLiveStore.instance.assignedSectorNumber;
+            final idx =
+                isLive ? HumRanges.indexOf(live.humidity) : st.rangeIdx;
+            if (idx >= 0) counts[idx]++;
+          }
+          return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
@@ -1440,92 +1639,89 @@ class _SmartDashboardState extends State<SmartDashboard> {
           const SizedBox(height: 10),
           _dashCard(
             title: 'Distribución de sectores',
-            child: SectorCarousel(slides: _sectorSlides(s), onAdd: onAdd),
+            child: SectorCarousel(
+                slides: _sectorSlides(s, live: live), onAdd: onAdd),
           ),
-        ],
+          ],
+        );
+        },
       ),
     );
   }
 
-  List<SectorSlide> _sectorSlides(_Stats s) {
+  /// Umbral de riego del sector que recibe la lectura real en vivo, según el
+  /// sector asignado en [BleLiveStore]. Null si el sector no existe o tiene
+  /// las alertas desactivadas.
+  double? _liveThresholdFrom(_Stats s, int sectorNumber) {
+    for (final st in s.sectorStats) {
+      if (st.sector.number == sectorNumber) {
+        if (!_alertsEnabled(st.sector)) return null;
+        return _irrigateBelow(st.sector, st.crop);
+      }
+    }
+    return null;
+  }
+
+  List<SectorSlide> _sectorSlides(_Stats s, {Reading? live}) {
     return [
-      for (final st in s.sectorStats)
-        SectorSlide(
-          name: st.sector.name,
-          variety: st.sector.variety,
-          fieldName: st.fieldName,
-          cropName: st.crop?.name,
-          humidity: st.avgHum,
-          tempLabel: st.maxTemp == null
-              ? null
-              : '${AppSettings.toDisplay(st.maxTemp!).toStringAsFixed(1)}${AppSettings.unitSuffix()}',
-          rangeIdx: st.rangeIdx,
-          statusText: st.statusText,
-          statusColor: st.statusColor,
-          onDelete: () => _deleteSector(st.sector),
-        ),
+      for (final st in s.sectorStats) _slideFor(st, live),
     ];
   }
 
-  // ---- Tabla de sectores ----------------------------------------------------
+  /// Estado (texto/color) de un sector según la lectura real en vivo.
+  String _liveStatusText(_SectorStat st, double hum) {
+    final threshold = _irrigateBelow(st.sector, st.crop);
+    if (hum < threshold) return 'Requiere riego';
+    return HumRanges.status[HumRanges.indexOf(hum)
+        .clamp(0, HumRanges.status.length - 1)];
+  }
 
-  Widget _sectorTable(_LoadResult r, _Stats s) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
-      child: _dashCard(
-        title: 'Sectores de riego',
-        child: Column(
-          children: [
-            for (final st in s.sectorStats)
-              _sectorRow(st),
-            if (s.sectorStats.isNotEmpty) const SizedBox(height: 2),
-            Row(
-              children: [
-                if (s.sectorStats.length < 8) ...[
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _seeding ? null : _seed,
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: kGreen,
-                        side: const BorderSide(color: kBorder),
-                      ),
-                      icon: _seeding
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child:
-                                  CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.agriculture_outlined, size: 16),
-                      label: const Text(
-                        'Completar diseño (8 sectores)',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed:
-                        _addingSector ? null : () => _addEmptySector(r),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: kBlue,
-                      side: const BorderSide(color: kBorder),
-                    ),
-                    icon: const Icon(Icons.add, size: 16),
-                    label: const Text(
-                      'Añadir sector',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
+  Color _liveStatusColor(_SectorStat st, double hum) {
+    final threshold = _irrigateBelow(st.sector, st.crop);
+    if (hum < threshold) return kRed;
+    return HumRanges.colors[HumRanges.indexOf(hum)
+        .clamp(0, HumRanges.colors.length - 1)];
+  }
+
+  /// Diapositiva del carousel. Si el sector es el asignado y hay lectura real
+  /// del sensor BLE, usa esa lectura (donut y estado) en vez de la nube.
+  SectorSlide _slideFor(_SectorStat st, Reading? live) {
+    final isLive = live != null &&
+        st.sector.number == BleLiveStore.instance.assignedSectorNumber;
+    if (isLive) {
+      final hum = live.humidity;
+      return SectorSlide(
+        name: st.sector.name,
+        variety: st.sector.variety,
+        fieldName: st.fieldName,
+        cropName: st.crop?.name,
+        humidity: hum,
+        tempLabel: null,
+        rangeIdx: HumRanges.indexOf(hum),
+        statusText: _liveStatusText(st, hum),
+        statusColor: _liveStatusColor(st, hum),
+        onDelete: () => _deleteSector(st.sector),
+        onTap: () => _openSector(st),
+      );
+    }
+    return SectorSlide(
+      name: st.sector.name,
+      variety: st.sector.variety,
+      fieldName: st.fieldName,
+      cropName: st.crop?.name,
+      humidity: st.avgHum,
+      tempLabel: st.maxTemp == null
+          ? null
+          : '${AppSettings.toDisplay(st.maxTemp!).toStringAsFixed(1)}${AppSettings.unitSuffix()}',
+      rangeIdx: st.rangeIdx,
+      statusText: st.statusText,
+      statusColor: st.statusColor,
+      onDelete: () => _deleteSector(st.sector),
+      onTap: () => _openSector(st),
     );
   }
+
+  // ---- Gestión de sectores --------------------------------------------------
 
   /// Crea un sector vacío (número siguiente) para ir incorporando más
   /// sectores en el futuro.
@@ -1602,99 +1798,6 @@ class _SmartDashboardState extends State<SmartDashboard> {
     }
   }
 
-  Widget _sectorRow(_SectorStat st) {
-    final suffix = AppSettings.unitSuffix();
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: kCardHi,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: st.statusColor.withValues(alpha: 0.4)),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: st.statusColor.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(Icons.grass, color: st.statusColor, size: 20),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  st.sector.name,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                    color: kText,
-                  ),
-                ),
-                Text(
-                  st.sector.variety,
-                  style: const TextStyle(fontSize: 11, color: kText2),
-                ),
-              ],
-            ),
-          ),
-          SizedBox(
-            width: 84,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  st.avgHum == null
-                      ? 'Humedad: —'
-                      : '${st.avgHum!.toStringAsFixed(1)}%',
-                  style: const TextStyle(fontSize: 13, color: kText),
-                ),
-                Text(
-                  st.maxTemp == null
-                      ? 'Temp: —'
-                      : 'Temp: ${AppSettings.toDisplay(st.maxTemp!).toStringAsFixed(1)}$suffix',
-                  style: const TextStyle(fontSize: 11, color: kText2),
-                ),
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(
-              color: st.statusColor.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              st.statusText,
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-                color: st.statusColor,
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          TextButton(
-            onPressed: () => _openSector(st),
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              visualDensity: VisualDensity.compact,
-            ),
-            child: const Text(
-              'Ver detalle',
-              style: TextStyle(fontSize: 11, color: kBlue),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   void _openSector(_SectorStat st) {
     Navigator.of(context).push(
       MaterialPageRoute(
@@ -1714,7 +1817,11 @@ class _SmartDashboardState extends State<SmartDashboard> {
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
       child: _dashCard(
         title: 'Evolución de humedad promedio',
-        child: FutureBuilder<_HistoryResult>(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _liveHistorySection(),
+            FutureBuilder<_HistoryResult>(
           future: _historyFuture,
           builder: (context, snap) {
             if (snap.connectionState != ConnectionState.done) {
@@ -1742,211 +1849,64 @@ class _SmartDashboardState extends State<SmartDashboard> {
               },
             );
           },
+            ),
+          ],
         ),
       ),
     );
   }
 
-  // ---- Ambiente y cultivo ---------------------------------------------------
-
-  Widget _ambientAndCrop(_LoadResult r) {
-    final firstField = r.bundles.isNotEmpty ? r.bundles.first.field : null;
-    final crops = r.cropById.values.toList();
-    final crop = crops.isNotEmpty ? crops.first : null;
-    final stats = _computeStats(r);
-    return LayoutBuilder(
-      builder: (context, c) {
-        final w = (c.maxWidth - 16 - 24) / 2;
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              SizedBox(
-                width: w,
-                child: _dashCard(
-                  title: 'Condiciones ambientales',
-                  child: _AmbientCard(
-                    fieldLat: firstField?.lat, fieldLon: firstField?.lon),
-                ),
-              ),
-              SizedBox(
-                width: w,
-                child: _dashCard(
-                  title: 'Estado del cultivo',
-                  child: _CropStatusCard(stats: stats, crop: crop),
-                ),
-              ),
-              SizedBox(
-                width: c.maxWidth - 32,
-                child: _dashCard(
-                  title: 'Equipamiento de riego',
-                  child: _EquipCard(field: firstField),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  // ---- Estado del sistema ---------------------------------------------------
-
-  Widget _systemStatus(_LoadResult r) {
-    final stats = _computeStats(r);
-    final auts = stats.all
-        .map((d) => d.autonomyDays)
-        .whereType<double>()
-        .where((v) => v.isFinite)
-        .toList();
-    final avgAutonomy =
-        auts.isEmpty ? double.nan : _mean(auts);
-    final rssis =
-        stats.all.map((d) => d.rssi).whereType<int>().toList();
-    final avgRssi =
-        rssis.isEmpty ? null : (rssis.reduce((a, b) => a + b) / rssis.length);
-    final lastSync = stats.all
-        .map((d) => d.lastReportAt)
-        .whereType<DateTime>()
-        .fold<DateTime?>(null,
-            (acc, t) => acc == null || t.isAfter(acc) ? t : acc);
-
-    return LayoutBuilder(
-      builder: (context, c) {
-        final w = (c.maxWidth - 16 - 24) / 2;
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              SizedBox(
-                width: w,
-                child: _dashCard(
-                  title: 'Estado energético',
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _energyRow(
-                          Icons.battery_std, kGreen,
-                          'Batería promedio',
-                          stats.avgBatt.isNaN
-                              ? '—'
-                              : '${stats.avgBatt.toStringAsFixed(0)}%'),
-                      FutureBuilder<_HistoryResult>(
-                        future: _historyFuture,
-                        builder: (context, snap) {
-                          final values = snap.data?.lastVoltage.values;
-                          final txt = (snap.connectionState ==
-                                          ConnectionState.done &&
-                                      values != null &&
-                                      values.isNotEmpty)
-                              ? '${values.first.toStringAsFixed(2)} V'
-                              : '—';
-                          return _energyRow(Icons.bolt, kYellow,
-                              'Voltaje (última lectura)', txt);
-                        },
-                      ),
-                      _energyRow(
-                          Icons.wb_sunny_outlined, kOrange,
-                          'Carga solar',
-                          '— (sin medidor)'),
-                      _energyRow(
-                          Icons.timer_outlined, kBlue,
-                          'Autonomía estimada',
-                          avgAutonomy.isNaN
-                              ? '—'
-                              : '${avgAutonomy.toStringAsFixed(0)} días'),
-                    ],
+  Widget _liveHistorySection() {
+    return ValueListenableBuilder<List<Reading>>(
+      valueListenable: BleLiveStore.instance.history,
+      builder: (context, readings, _) {
+        final live = BleLiveStore.instance.live.value;
+        if (live == null || readings.length < 2) return const SizedBox.shrink();
+        final points = <MetricPoint>[
+          for (final r in readings)
+            if (r.humidity > 0) MetricPoint(r.timestamp.toLocal(), r.humidity),
+        ];
+        if (points.length < 2) return const SizedBox.shrink();
+        final step = (points.length / 240).ceil().clamp(1, points.length);
+        final sampled = [
+          for (var i = 0; i < points.length; i += step) points[i],
+        ];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.bluetooth, size: 14, color: kBlue),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Sensor en vivo (Bluetooth) · '
+                    '${BleLiveStore.instance.deviceName.value ?? 'Nodo'}',
+                    style: const TextStyle(
+                        color: kText2,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold),
                   ),
                 ),
-              ),
-              SizedBox(
-                width: w,
-                child: _dashCard(
-                  title: 'Comunicación',
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          const Expanded(
-                            child: Text('Señal (RSSI promedio)',
-                                style: TextStyle(fontSize: 12, color: kText2)),
-                          ),
-                          if (avgRssi != null) ...[
-                            SignalBars(rssi: avgRssi.round()),
-                            const SizedBox(width: 6),
-                            Text(
-                              '$avgRssi dBm',
-                              style: const TextStyle(
-                                  fontSize: 12, color: kText),
-                            ),
-                          ] else
-                            const Text('—',
-                                style: TextStyle(color: kText2)),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      _energyRow(
-                          Icons.sync, kGreen,
-                          'Última sincronización',
-                          lastSync == null ? '—' : _timeAgo(lastSync)),
-                      const SizedBox(height: 6),
-                      _energyRow(
-                          Icons.signal_cellular_alt, avgRssi == null
-                              ? kText3
-                              : (avgRssi <= -95
-                                  ? kRed
-                                  : avgRssi <= -85
-                                      ? kOrange
-                                      : kGreen),
-                          'Calidad de conexión',
-                          avgRssi == null
-                              ? '—'
-                              : avgRssi <= -95
-                                  ? 'Pésima'
-                                  : avgRssi <= -85
-                                      ? 'Débil'
-                                      : avgRssi <= -70
-                                          ? 'Regular'
-                                          : 'Buena'),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            MetricsChart(
+              series: [
+                MetricSeries(label: 'Humedad', color: kBlue, points: sampled),
+              ],
+              unitLabel: '%',
+              minY: 0,
+              maxY: 100,
+              showHour: true,
+              emptyLabel: 'Sin datos del sensor',
+            ),
+            const SizedBox(height: 14),
+            const Divider(color: kBorder, height: 1),
+            const SizedBox(height: 12),
+          ],
         );
       },
-    );
-  }
-
-  Widget _energyRow(IconData icon, Color color, String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          Icon(icon, size: 16, color: color),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              label,
-              style: const TextStyle(fontSize: 12, color: kText2),
-            ),
-          ),
-          Text(
-            value,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.bold,
-              color: kText,
-            ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -2405,373 +2365,4 @@ class _Stats {
   final List<CloudDevice> all;
   const _Stats(this.avgHum, this.avgTemp, this.total, this.active,
       this.avgBatt, this.sectorStats, this.driest, this.all);
-}
-
-class _NextRiego {
-  final String? sector;
-  final double? hours;
-  final bool needNow;
-  const _NextRiego(this.sector, this.hours, {this.needNow = false});
-}
-
-// ---- Tarjeta de condiciones ambientales (Open-Meteo) ------------------------
-
-class _AmbientCard extends StatefulWidget {
-  final double? fieldLat;
-  final double? fieldLon;
-  const _AmbientCard({this.fieldLat, this.fieldLon});
-
-  /// Resuelve las coordenadas: GPS del dispositivo si está disponible,
-  /// en caso contrario las coordenadas guardadas del predio.
-  static Future<({double lat, double lon, bool fromGps})?> _resolve(
-      double? fieldLat, double? fieldLon) async {
-    final gps = await LocationService.instance.getPosition();
-    if (gps != null) return (lat: gps.lat, lon: gps.lon, fromGps: true);
-    if (fieldLat != null && fieldLon != null) {
-      return (lat: fieldLat, lon: fieldLon, fromGps: false);
-    }
-    return null;
-  }
-
-  @override
-  State<_AmbientCard> createState() => _AmbientCardState();
-}
-
-class _ClimaData {
-  final double lat;
-  final double lon;
-  final bool fromGps;
-  final CurrentConditions w;
-  _ClimaData(this.lat, this.lon, this.fromGps, this.w);
-}
-
-class _AmbientCardState extends State<_AmbientCard> {
-  late Future<_ClimaData?> _future;
-
-  Future<_ClimaData?> _load() async {
-    final ({double lat, double lon, bool fromGps})? coords;
-    try {
-      coords = await _AmbientCard._resolve(widget.fieldLat, widget.fieldLon);
-    } catch (e) {
-      debugPrint('[Clima] Error de coordenadas: $e');
-      return null;
-    }
-    if (coords == null) return null;
-    final w = await WeatherService.instance.current(coords.lat, coords.lon);
-    return _ClimaData(coords.lat, coords.lon, coords.fromGps, w);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _future = _load();
-  }
-
-  void _refresh() {
-    setState(() {
-      _future = _load();
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<_ClimaData?>(
-      future: _future,
-      builder: (context, snap) {
-        if (snap.connectionState != ConnectionState.done) {
-          return const SizedBox(
-            height: 120,
-            child: Center(
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-          );
-        }
-        if (snap.hasError) {
-          debugPrint('[Clima] Error al consultar: ${snap.error}');
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Align(
-                alignment: Alignment.centerRight,
-                child: IconButton(
-                  onPressed: _refresh,
-                  icon: const Icon(Icons.refresh, size: 18, color: kBlue),
-                  tooltip: 'Actualizar',
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints.tightFor(width: 32, height: 32),
-                ),
-              ),
-              const Text(
-                'No se pudo consultar el clima.',
-                style: TextStyle(fontSize: 12, color: kText2),
-              ),
-            ],
-          );
-        }
-        final data = snap.data;
-        if (data == null) {
-          debugPrint('[Clima] Sin coordenadas (GPS ni predio)');
-          return const Text(
-            'Sin coordenadas (activa el GPS o configura el predio).',
-            style: TextStyle(fontSize: 12, color: kText2),
-          );
-        }
-        final w = data.w;
-        debugPrint('[Clima] OK: T=${w.temperatureC} hum='
-            '${w.relativeHumidityPct}% lluvia=${w.precipitationMm}mm');
-        final t = AppSettings.toDisplay(w.temperatureC);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Align(
-              alignment: Alignment.centerRight,
-              child: IconButton(
-                onPressed: _refresh,
-                icon: const Icon(Icons.refresh, size: 18, color: kBlue),
-                tooltip: 'Actualizar',
-                padding: EdgeInsets.zero,
-                constraints:
-                    const BoxConstraints.tightFor(width: 32, height: 32),
-              ),
-            ),
-            _ambRow(Icons.thermostat, kOrange,
-                '${t.toStringAsFixed(1)}${AppSettings.unitSuffix()}',
-                'Temperatura ambiente'),
-            _ambRow(Icons.water_drop_outlined, kBlue,
-                '${w.relativeHumidityPct.toStringAsFixed(0)}%',
-                'Humedad relativa'),
-            _ambRow(Icons.umbrella_outlined, kBlue,
-                '${w.precipitationMm.toStringAsFixed(1)} mm'
-                    '${w.rainToday ? ' · lluvia' : ''}',
-                'Lluvia (hoy)'),
-            _ambRow(Icons.wb_sunny_outlined, kYellow,
-                '${w.solarRadiationWm2.toStringAsFixed(0)} W/m²',
-                'Radiación solar'),
-            _ambRow(Icons.air, kText2,
-                '${w.windSpeedKmh.toStringAsFixed(0)} km/h', 'Viento'),
-            _ambRow(Icons.location_on_outlined, kText3,
-                data.fromGps ? 'GPS del teléfono' : 'Coordenadas predio',
-                'Ubicación'),
-          ],
-        );
-      },
-    );
-  }
-
-  Widget _ambRow(IconData icon, Color color, String value, String label) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          Icon(icon, size: 16, color: color),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              label,
-              style: const TextStyle(fontSize: 12, color: kText2),
-            ),
-          ),
-          Text(
-            value,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.bold,
-              color: kText,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---- Equipamiento de riego --------------------------------------------------
-
-class _EquipCard extends StatelessWidget {
-  final Field? field;
-  const _EquipCard({required this.field});
-
-  @override
-  Widget build(BuildContext context) {
-    final f = field;
-    final rows = <(IconData, Color, String, String)>[
-      if (f?.pumpModel != null)
-        (Icons.settings_backup_restore, kBlue, 'Bomba', f!.pumpModel!),
-      if (f?.pumpHp != null)
-        (Icons.flash_on_outlined, kYellow, 'Potencia', '${f!.pumpHp}'),
-      if (f?.filterType != null)
-        (Icons.filter_alt_outlined, kGreen, 'Filtro', f!.filterType!),
-      if (f?.filterInches != null)
-        (Icons.straighten, kOrange, 'Entrada', '${f!.filterInches}'),
-      if (f?.filterModel != null)
-        (Icons.qr_code_2, kText2, 'Modelo filtro', f!.filterModel!),
-    ];
-    if (rows.isEmpty) {
-      return const Text(
-        'Sin datos de equipamiento.',
-        style: TextStyle(fontSize: 12, color: kText2),
-      );
-    }
-    return Column(
-      children: [
-        for (final (icon, color, label, value) in rows)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                Icon(icon, size: 16, color: color),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    label,
-                    style: const TextStyle(fontSize: 12, color: kText2),
-                  ),
-                ),
-          Flexible(
-            child: Text(
-              value,
-              overflow: TextOverflow.ellipsis,
-              maxLines: 1,
-              textAlign: TextAlign.right,
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                color: kText,
-              ),
-            ),
-          ),
-              ],
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-// ---- Estado del cultivo -----------------------------------------------------
-
-class _CropStatusCard extends StatelessWidget {
-  final _Stats stats;
-  final Crop? crop;
-  const _CropStatusCard({required this.stats, required this.crop});
-
-  @override
-  Widget build(BuildContext context) {
-    final level = _cropLevel();
-    final (label, color, icon) = switch (level) {
-      3 => ('Excelente', kGreen, Icons.verified_outlined),
-      2 => ('Bueno', kBlue, Icons.thumb_up_alt_outlined),
-      1 => ('Precaución', kYellow, Icons.error_outline),
-      _ => ('Crítico', kRed, Icons.warning_amber_rounded),
-    };
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(icon, size: 34, color: color),
-            const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: color,
-                  ),
-                ),
-                Text(
-                  crop?.name ?? 'Cultivo',
-                  style: const TextStyle(fontSize: 12, color: kText2),
-                ),
-              ],
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _seg(Icons.water_drop_outlined, kBlue, 'Humedad',
-                  _humScore()),
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: _seg(Icons.energy_savings_leaf_outlined, kGreen, 'Batería',
-                  stats.avgBatt.isNaN ? 0 : stats.avgBatt.clamp(0, 100)),
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: _seg(Icons.sensors, kOrange, 'Conectividad',
-                  stats.total == 0
-                      ? 0
-                      : (stats.active * 100 / stats.total).toDouble()),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  int _cropLevel() {
-    final h = _humScore();
-    final b = stats.avgBatt.isNaN ? 0.0 : stats.avgBatt.clamp(0.0, 100.0);
-    final c = stats.total == 0
-        ? 0.0
-        : (stats.active * 100 / stats.total).clamp(0.0, 100.0);
-    final score = h * 0.5 + b * 0.25 + c * 0.25;
-    if (score >= 80) return 3;
-    if (score >= 60) return 2;
-    if (score >= 40) return 1;
-    return 0;
-  }
-
-  double _humScore() {
-    if (stats.avgHum.isNaN) return 0;
-    final minH = crop?.minHumidity ?? 30;
-    final maxH = crop?.maxHumidity ?? 70;
-    final h = stats.avgHum;
-    if (h >= minH && h <= maxH) return 100;
-    final ideal = (minH + maxH) / 2;
-    return (100 - ((h - ideal).abs() / ideal) * 100).clamp(0.0, 100.0);
-  }
-
-  Widget _seg(IconData icon, Color color, String label, double v) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(icon, size: 13, color: color),
-            const SizedBox(width: 4),
-            Expanded(
-              child: Text(
-                label,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 10, color: kText2),
-              ),
-            ),
-            Text(
-              '${v.round()}',
-              style: const TextStyle(fontSize: 10, color: kText),
-            ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: v / 100,
-            minHeight: 5,
-            backgroundColor: kBorder,
-            valueColor: AlwaysStoppedAnimation<Color>(color),
-          ),
-        ),
-      ],
-    );
-  }
 }

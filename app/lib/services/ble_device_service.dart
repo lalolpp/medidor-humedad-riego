@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:medidor_humedad/models/device.dart';
 import 'package:medidor_humedad/models/reading.dart';
+import 'package:medidor_humedad/services/device_prefs.dart';
 import 'package:medidor_humedad/services/device_service.dart';
 import 'package:medidor_humedad/services/nodo_connection.dart';
 
@@ -66,7 +67,17 @@ class BleDeviceService implements DeviceService {
         ));
       }
     }
+    _filterToPreferred(list);
     return list;
+  }
+
+  /// Si hay un nodo vinculado, deja únicamente ese medidor en la lista para
+  /// no mostrar varios ESP32 con el mismo firmware. Sin preferencia fija, se
+  /// muestran todos.
+  void _filterToPreferred(List<DiscoveredDevice> list) {
+    final mac = DevicePrefs.instance.preferredBtMac;
+    if (mac == null || mac.isEmpty) return;
+    list.removeWhere((d) => d.id.toUpperCase() != mac.toUpperCase());
   }
 
   @override
@@ -78,6 +89,7 @@ class BleDeviceService implements DeviceService {
     );
     await dev.connect(license: License.nonprofit);
     await dev.discoverServices();
+    await DevicePrefs.instance.remember(device.id, device.name);
     return BleNodoConnection(dev);
   }
 
@@ -233,13 +245,55 @@ class BleNodoConnection implements NodoConnection {
   final _controller = StreamController<Reading?>.broadcast();
   StreamSubscription? _liveSub;
 
-  BleNodoConnection(this._device) {
+  /// Desfase (segundos) a sumar a cada timestamp del nodo porque en modo
+  /// "banco" el ESP32 no sincroniza hora (sin NTP) y reporta segundos desde
+  /// el boot (~1970). 0 si el nodo tiene reloj real.
+  int _clockOffsetSec;
+
+  BleNodoConnection(this._device)
+      : _clockOffsetSec = DevicePrefs.instance
+            .getClockOffsetSec(_device.remoteId.str) {
     _mapCharacteristics();
     _liveSub = _liveChr?.onValueReceived.listen((value) {
       final r = _parseLive(value);
       if (r != null && !_controller.isClosed) _controller.add(r);
     });
   }
+
+  /// Detecta y guarda el desfase de reloj del nodo usando la lectura en vivo:
+  /// si llegó de un nodo sin NTP (timestamp años en el pasado), todo lo que
+  /// descarguemos se desplaza para caer en época real. Se llama al conectar.
+  Future<void> calibrateClock(DateTime now) async {
+    final raw = await _readRawLive();
+    if (raw == null) return;
+    final diff = now.difference(raw.timestamp);
+    // Sincronizado con NTP: el vivo está "ahora" o a minutos. Sin NTP: años/meses.
+    if (raw.timestamp.year < 2020 ||
+        diff.inDays.abs() > 2) {
+      _clockOffsetSec = diff.inSeconds;
+      await DevicePrefs.instance
+          .setClockOffsetSec(_device.remoteId.str, _clockOffsetSec);
+    } else {
+      _clockOffsetSec = 0;
+      await DevicePrefs.instance
+          .setClockOffsetSec(_device.remoteId.str, 0);
+    }
+  }
+
+  Reading _applyClock(Reading r) {
+    if (_clockOffsetSec == 0) return r;
+    return r.shifted(Duration(seconds: _clockOffsetSec));
+  }
+
+  Future<Reading?> _readRawLive() async {
+    final value = await _liveChr?.read();
+    if (value == null) return null;
+    return _parseLive(value, applyClock: false);
+  }
+
+  /// Cambios del estado BLE del hardware (conectado/desconectado).
+  Stream<BluetoothConnectionState> get connectionStateStream =>
+      _device.connectionState;
 
   void _mapCharacteristics() {
     for (final service in _device.servicesList) {
@@ -268,12 +322,15 @@ class BleNodoConnection implements NodoConnection {
     }
   }
 
-  Reading? _parseLive(List<int> value) {
+  Reading? _parseLive(List<int> value, {bool applyClock = true}) {
     final text = utf8.decode(value, allowMalformed: true).trim();
     if (text.isEmpty) return null;
     try {
       final json = jsonDecode(text);
-      if (json is Map<String, dynamic>) return Reading.fromJsonMap(json);
+      if (json is Map<String, dynamic>) {
+        final r = Reading.fromJsonMap(json);
+        return applyClock ? _applyClock(r) : r;
+      }
     } catch (_) {}
     return null;
   }
@@ -330,24 +387,63 @@ class BleNodoConnection implements NodoConnection {
   }
 
   @override
-  Future<List<Reading>> readHistory() async {
+  Future<List<Reading>> readHistory({
+    void Function(int received)? onProgress,
+  }) async {
     final readings = <Reading>[];
-    while (true) {
-      final chunk = await _histNextChr?.read();
-      if (chunk == null) break;
+    var emptyTries = 0;
+    final chr = _histNextChr;
+    if (chr == null) {
+      debugPrint('[BLE] readHistory: característica de historial no encontrada');
+      return readings;
+    }
+    final total = await readHistoryCount();
+    debugPrint('[BLE] readHistory: total en nodo = $total');
+
+    // Multiples chunks; cada Read del nodo entrega lo que quepa en una
+    // respuesta GATT (~512 B, ~2-3 lecturas). Se termina cuando el nodo
+    // devuelve vacío (fin del historial) o al alcanzar [total].
+    var safety = 0;
+    const int maxReads = 2000;
+    while (safety++ < maxReads) {
+      if (total > 0 && readings.length >= total) break;
+      final chunk = await chr.read();
       final text = utf8.decode(chunk, allowMalformed: true).trim();
-      if (text.isEmpty || text == '[]') break;
-      final decoded = jsonDecode(text);
-      if (decoded is! List) break;
+      debugPrint('[BLE] readHistory chunk #$safety: "${_clip(text)}" '
+          '(${text.length} chars)');
+
+      if (text.isEmpty || text == '[]') {
+        emptyTries++;
+        if (emptyTries >= 3) break; // el nodo no tiene (más) lecturas
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        continue;
+      }
+      emptyTries = 0;
+
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(text);
+      } catch (_) {
+        debugPrint('[BLE] readHistory: respuesta no JSON, cortando');
+        break;
+      }
+      if (decoded is! List) {
+        debugPrint('[BLE] readHistory: no es lista, cortando');
+        break;
+      }
+      if (decoded.isEmpty) break;
       for (final item in decoded) {
         if (item is Map<String, dynamic>) {
-          readings.add(Reading.fromJsonMap(item));
+          readings.add(_applyClock(Reading.fromJsonMap(item)));
         }
       }
-      if (decoded.length < 20) break;
+      onProgress?.call(readings.length);
     }
+    debugPrint('[BLE] readHistory total: ${readings.length} lecturas');
     return readings;
   }
+
+  static String _clip(String s) => s.length <= 120 ? s : '${s.substring(0, 120)}…';
 
   @override
   Future<ConnectionStatus?> readConnectionStatus() async {

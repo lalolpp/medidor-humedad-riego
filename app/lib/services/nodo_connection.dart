@@ -10,7 +10,9 @@ abstract class NodoConnection {
   Future<Reading?> readLive();
   Future<BatteryInfo?> readBattery();
   Future<int> readHistoryCount();
-  Future<List<Reading>> readHistory();
+  Future<List<Reading>> readHistory({
+    void Function(int received)? onProgress,
+  });
   Future<ConnectionStatus?> readConnectionStatus();
   Future<void> setValve(bool on);
   Future<bool?> readValve();

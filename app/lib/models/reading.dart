@@ -25,6 +25,34 @@ class Reading {
 
   double? humidityAt(int depthCm) => humidityByDepth[depthCm];
 
+  /// Copia con el timestamp desplazado [offset] (corrección de reloj del nodo).
+  Reading shifted(Duration offset) => Reading(
+        timestamp: timestamp.add(offset),
+        humidity: humidity,
+        soilTemp: soilTemp,
+        temperature30C: temperature30C,
+        temperature70C: temperature70C,
+        humidityByDepth: humidityByDepth,
+        batteryVoltage: batteryVoltage,
+        batteryLevel: batteryLevel,
+        rssi: rssi,
+      );
+
+  Map<String, dynamic> toJson() => {
+        't': timestamp.millisecondsSinceEpoch,
+        'h': humidity,
+        if (!soilTemp.isNaN) 'st': soilTemp,
+        if (temperature30C != null) 'temp30': temperature30C,
+        if (temperature70C != null) 'temp70': temperature70C,
+        if (humidityByDepth.isNotEmpty)
+          'humidityProfile': {
+            for (final e in humidityByDepth.entries) '${e.key}': e.value,
+          },
+        'bV': batteryVoltage,
+        'bL': batteryLevel,
+        'rssi': rssi,
+      };
+
   factory Reading.fromJsonMap(Map<String, dynamic> json) {
     final profile = _profileFrom(json);
     final primaryHumidity = _number(json['h'] ?? json['humidity']);

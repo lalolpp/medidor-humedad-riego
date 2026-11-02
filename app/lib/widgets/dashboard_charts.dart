@@ -173,6 +173,7 @@ class SectorSlide {
   final String statusText;
   final Color statusColor;
   final VoidCallback? onDelete;
+  final VoidCallback? onTap;
 
   const SectorSlide({
     required this.name,
@@ -185,6 +186,7 @@ class SectorSlide {
     required this.statusText,
     required this.statusColor,
     this.onDelete,
+    this.onTap,
   });
 }
 
@@ -356,7 +358,12 @@ class _SectorCarouselState extends State<SectorCarousel> {
       if (s.cropName != null && s.cropName!.isNotEmpty) s.cropName!,
       if (s.tempLabel != null) 'Temp: ${s.tempLabel}',
     ].join(' · ');
-    return Container(
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: s.onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
       margin: const EdgeInsets.symmetric(horizontal: 30, vertical: 2),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
@@ -440,6 +447,8 @@ class _SectorCarouselState extends State<SectorCarousel> {
               child: _deleteButton(s),
             ),
         ],
+      ),
+    ),
       ),
     );
   }

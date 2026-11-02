@@ -7,6 +7,8 @@
 #include "sensor.h"
 #include "readings_store.h"
 #include "cloud.h"
+#include "lte_cloud.h"
+#include "lte.h"
 #include "ble_service.h"
 #include "valve.h"
 
@@ -19,10 +21,11 @@ static unsigned long valveOpenedAt = 0;
 static float lastBatteryVoltage = 0.0f;
 
 #if DEBUG_ALWAYS_ON
-// Cadencia del ciclo de nube en banco (USB): 5 s para probar el relé/riego
-// rápido. No afecta a terreno (`esp32dev_ota`), que sigue con deep sleep.
+// Cadencia del ciclo en banco (USB): 10 min para no saturar la partición
+// LittleFS (192 KB) con la escritura de pruebas. No afecta a terreno
+// (`esp32dev_ota`), que sigue con deep sleep.
 #ifndef BENCH_CYCLE_MS
-#define BENCH_CYCLE_MS 5000UL
+#define BENCH_CYCLE_MS 600000UL
 #endif
 static unsigned long nextPublishAt = 0;
 #endif
@@ -37,14 +40,20 @@ static void runCloudCycle(SensorReading &r) {
   Serial.println("[CLOUD] omitido en modo banco (control por BLE, sin nube)");
   return;
 #endif
-  Serial.println("[CLOUD] habilitado, intentando ciclo de publicación");
-  if (!cloudLogin()) return;
 
-  // Aplica el comando de riego antes de publicar: si la app ordenó abrir
-  // la válvula, este ciclo lo deja accionado (y el loop lo mantiene).
-  // Safety: no abre válvula si la batería está por debajo del mínimo.
+  // Transporte: prioriza WiFi; si no hay cobertura, cae a LTE (A7670).
+  const bool wifiUp = cloudLogin();
+  const bool lteUp = wifiUp ? false : ltePowerOn();
+  const bool online = wifiUp || lteUp;
+  Serial.printf("[CLOUD] transporte: %s (WiFi=%d LTE=%d)\n",
+                online ? "ONLINE" : "OFFLINE", wifiUp, lteUp);
+  if (!online) return;
+
+  // Lee el comando de riego, por el transporte que esté activo.
   String valveState;
-  if (cloudFetchValve(valveState)) {
+  bool gotValve = wifiUp ? cloudFetchValve(valveState)
+                         : lteCloudFetchConfig("valveState", valveState);
+  if (gotValve) {
     const bool benchPower = r.batteryVoltage >= 4.15f || r.batteryVoltage < 0.5f;
     // Importante evaluarlo AQUÍ: valveState ya fue llenado por cloudFetchValve,
     // si no, la comparación con "" nunca bloquearía el ON con batería baja.
@@ -63,24 +72,40 @@ static void runCloudCycle(SensorReading &r) {
 
   // Ajusta el intervalo de reporte según la configuración remota
   // (configurado desde la app) antes de publicar.
-  settingsSetInterval(cloudFetchInterval(settings().samplingIntervalMin));
+  if (wifiUp) {
+    settingsSetInterval(cloudFetchInterval(settings().samplingIntervalMin));
+  } else {
+    String iv;
+    if (lteCloudFetchConfig("intervalMin", iv)) {
+      uint16_t v = (uint16_t)strtoul(iv.c_str(), nullptr, 10);
+      if (v > 0) settingsSetInterval(v);
+    }
+  }
+
   float days = autonomyDays(settings().samplingIntervalMin,
                             settings().batteryCapacityMah, r.batteryLevel01);
-  if (cloudPublish(r, settings().samplingIntervalMin, days)) {
+  bool published = wifiUp
+      ? cloudPublish(r, settings().samplingIntervalMin, days)
+      : lteCloudPublish(r, settings().samplingIntervalMin, days);
+  if (published) {
     // Reenvía las lecturas que quedaron pendientes mientras no hubo red.
-    cloudBackfill(r.timestampSec);
+    // El backfill (comentado aquí) es WiFi; con LTE se publica bajo demanda.
+    if (wifiUp) cloudBackfill(r.timestampSec);
   }
 
 #ifdef ENABLE_OTA
-  String otaUrl, otaVersion;
-  if (cloudFetchOta(otaUrl, otaVersion) && otaVersion != FIRMWARE_VERSION) {
-    Serial.printf("[OTA] versión remota %s != local %s, actualizando...\n",
-                  otaVersion.c_str(), FIRMWARE_VERSION);
-    performOta(otaUrl);
+  if (wifiUp) {
+    String otaUrl, otaVersion;
+    if (cloudFetchOta(otaUrl, otaVersion) && otaVersion != FIRMWARE_VERSION) {
+      Serial.printf("[OTA] versión remota %s != local %s, actualizando...\n",
+                    otaVersion.c_str(), FIRMWARE_VERSION);
+      performOta(otaUrl);
+    }
   }
 #endif
 
-  cloudDisconnect();
+  if (wifiUp) cloudDisconnect();
+  else lteDisconnect();
 }
 
 void setup() {
@@ -135,6 +160,10 @@ void loop() {
     SensorReading r = readSensor();
     lastBatteryVoltage = r.batteryVoltage;
     readingsAppend(r, settings().samplingIntervalMin);
+    // Publica la lectura nueva en la característica BLE "en vivo" para que la
+    // app la actualice en cada ciclo (sin esto queda congelado el valor del
+    // arranque).
+    bleSetLatestReading(r);
     nextPublishAt = millis() + BENCH_CYCLE_MS;
   }
 #endif
@@ -157,7 +186,12 @@ void loop() {
     {
       bleWindowEnd = millis() + VALVE_RECHECK_MS;
       String valveState;
-      if (cloudFetchValve(valveState) && valveState != "ON") {
+      bool gotValve = cloudFetchValve(valveState);
+      if (!gotValve && ltePowerOn()) {
+        gotValve = lteCloudFetchConfig("valveState", valveState);
+        lteDisconnect();
+      }
+      if (gotValve && valveState != "ON") {
         valveSet(false);
       }
     }

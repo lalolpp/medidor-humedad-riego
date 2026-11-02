@@ -2,6 +2,7 @@
 #include "config.h"
 #include "storage.h"
 #include "readings_store.h"
+#include "profile_payload.h"
 #include <WiFi.h>
 #include <vector>
 #include <WiFiClientSecure.h>
@@ -147,6 +148,7 @@ static bool postReading(const String &token, const SensorReading &r,
   f["intervalMin"]["integerValue"] = String(intervalMin);
   f["autonomyDays"]["doubleValue"] = daysNoSun;
   f["ts"]["integerValue"] = String((long)r.timestampSec);
+  addSoilProfile(f, r);
 
   String payload;
   serializeJson(doc, payload);
@@ -167,6 +169,7 @@ static bool updateDeviceMeta(const String &token, const SensorReading &r,
   url += "?updateMask.fieldPaths=humidity&updateMask.fieldPaths=soilTemp";
   url += "&updateMask.fieldPaths=batteryLevel&updateMask.fieldPaths=rssi";
   url += "&updateMask.fieldPaths=intervalMin&updateMask.fieldPaths=autonomyDays";
+  url += "&updateMask.fieldPaths=soilProfile&updateMask.fieldPaths=hasSoilProfile";
   url += "&updateMask.fieldPaths=lastReportAt";
 
   JsonDocument doc;
@@ -177,6 +180,8 @@ static bool updateDeviceMeta(const String &token, const SensorReading &r,
   f["rssi"]["integerValue"] = String(r.rssi);
   f["intervalMin"]["integerValue"] = String(intervalMin);
   f["autonomyDays"]["doubleValue"] = daysNoSun;
+  f["hasSoilProfile"]["booleanValue"] = true;
+  addSoilProfile(f, r);
   f["lastReportAt"]["stringValue"] = isoUtcNow();
 
   String payload;
@@ -274,6 +279,7 @@ static bool commitReadings(const String &token,
     f["rssi"]["integerValue"] = String(sr.r.rssi);
     f["intervalMin"]["integerValue"] = String(sr.intervalMin);
     f["ts"]["integerValue"] = String((long)sr.r.timestampSec);
+    addSoilProfile(f, sr.r);
   }
 
   String payload;

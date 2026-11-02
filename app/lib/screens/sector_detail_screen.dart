@@ -4,6 +4,9 @@ import 'package:medidor_humedad/models/crop.dart';
 import 'package:medidor_humedad/models/reading.dart';
 import 'package:medidor_humedad/models/sector.dart';
 import 'package:medidor_humedad/services/app_settings.dart';
+import 'package:medidor_humedad/services/auth_service.dart';
+import 'package:medidor_humedad/services/device_history_cache.dart';
+import 'package:medidor_humedad/services/ble_live_store.dart';
 import 'package:medidor_humedad/services/cloud_service.dart';
 import 'package:medidor_humedad/widgets/metrics_chart.dart';
 import 'package:medidor_humedad/widgets/signal_bars.dart';
@@ -27,19 +30,10 @@ class SectorDetailScreen extends StatefulWidget {
 }
 
 class _SectorDetailScreenState extends State<SectorDetailScreen> {
+  late List<CloudDevice> _devices;
   late Future<List<Reading>> _comparisonFuture;
   int _rangeHours = 24;
-  bool _sendingValve = false;
-
-  /// Override local tras enviar un comando (la lista de dispositivos viene del
-  /// widget padre y no se refresca sola); null = usar el estado en la nube.
-  bool? _valveOverride;
-
-  /// true si alguna sonda del sector está regando según la nube.
-  bool get _cloudIrrigating =>
-      widget.devices.any((d) => d.valveState == 'ON');
-
-  bool get _irrigating => _valveOverride ?? _cloudIrrigating;
+  bool _refreshing = false;
 
   /// Umbral de riego: el propio del sector si está definido, si no el del cultivo.
   double? get _threshold {
@@ -58,15 +52,48 @@ class _SectorDetailScreenState extends State<SectorDetailScreen> {
   @override
   void initState() {
     super.initState();
+    _devices = widget.devices;
     _comparisonFuture = _loadComparison();
+  }
+
+  /// Recarga las sondas del sector desde la nube y actualiza la comparativa.
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      final uid = AuthService.instance.currentUser?.uid;
+      if (uid != null) {
+        List<CloudDevice> updated = [];
+        try {
+          final all = await CloudService.instance.myDevices(uid);
+          updated = all
+              .where((d) =>
+                  d.fieldId == widget.sector.fieldId &&
+                  d.sectorId == widget.sector.id)
+              .toList();
+        } catch (_) {}
+        if (updated.isNotEmpty && mounted) {
+          setState(() => _devices = updated);
+        }
+      }
+      if (!mounted) return;
+      setState(() => _comparisonFuture = _loadComparison());
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
   }
 
   Future<List<Reading>> _loadComparison() async {
     final since = DateTime.now().subtract(Duration(hours: _rangeHours));
+    final now = DateTime.now();
     final results = await Future.wait([
-      for (final d in widget.devices)
+      for (final d in _devices)
         CloudService.instance.readingsFor(d.deviceId,
-            from: since, limit: 1000),
+            from: since, limit: 1000)
+            .then<List<Reading>>((list) async => list.isNotEmpty
+                ? list
+                : DeviceHistoryCache.instance.loadWindow(d.deviceId, since, now))
+            .catchError((_) => DeviceHistoryCache.instance.loadWindow(d.deviceId, since, now)),
     ]);
     return results.expand((r) => r).toList();
   }
@@ -79,180 +106,63 @@ class _SectorDetailScreenState extends State<SectorDetailScreen> {
     });
   }
 
-  /// Envía el comando de válvula a TODAS las sondas del sector.
-  Future<void> _setSectorIrrigation(bool on) async {
-    if (widget.devices.isEmpty || _sendingValve) return;
-    if (on) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          icon: const Icon(Icons.water_drop, color: Colors.blue, size: 40),
-          title: Text('Iniciar riego · ${widget.sector.name}'),
-          content: Text(
-            'Se enviará el comando de apertura a ${widget.devices.length} '
-            '${widget.devices.length == 1 ? 'sonda' : 'sondas'}. El nodo la '
-            'aplicará en su próximo ciclo.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Regar'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-    setState(() => _sendingValve = true);
-    try {
-      for (final d in widget.devices) {
-        await CloudService.instance
-            .setValveCommand(d.deviceId, on ? 'ON' : 'OFF', 'manual');
-      }
-      if (!mounted) return;
-      setState(() => _valveOverride = on);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(on
-              ? 'Riego iniciado en ${widget.sector.name}'
-              : 'Riego detenido en ${widget.sector.name}'),
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e')),
-      );
-    } finally {
-      if (mounted) setState(() => _sendingValve = false);
-    }
-  }
-
-  Widget _irrigationControlCard() {
-    final irrigating = _irrigating;
-    final hasDevices = widget.devices.isNotEmpty;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 16),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.water_drop,
-                  size: 18,
-                  color: irrigating ? Colors.green : Colors.grey,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    'Riego del sector',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                ),
-                Text(
-                  _sendingValve
-                      ? 'Enviando…'
-                      : irrigating
-                          ? 'Regando'
-                          : 'Detenido',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    color: irrigating ? Colors.green : Colors.grey,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor:
-                          irrigating ? Colors.green.shade700 : null,
-                      foregroundColor: irrigating ? Colors.white : null,
-                    ),
-                    onPressed: hasDevices && !_sendingValve && !irrigating
-                        ? () => _setSectorIrrigation(true)
-                        : null,
-                    icon: const Icon(Icons.play_arrow),
-                    label: const Text('Iniciar riego'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor:
-                          irrigating ? Colors.red.shade700 : null,
-                      foregroundColor: irrigating ? Colors.white : null,
-                    ),
-                    onPressed: hasDevices && !_sendingValve && irrigating
-                        ? () => _setSectorIrrigation(false)
-                        : null,
-                    icon: const Icon(Icons.stop),
-                    label: const Text('Detener'),
-                  ),
-                ),
-              ],
-            ),
-            if (!hasDevices)
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Text(
-                  'Asigna una sonda al sector para poder regar.',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = widget.sector;
     final suffix = AppSettings.unitSuffix();
 
+    if (s.number == BleLiveStore.instance.assignedSectorNumber &&
+        _threshold != null) {
+      BleLiveStore.instance.lowHumidityThreshold = _threshold;
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: Text('${s.name} · ${s.variety}'),
+        actions: [
+          IconButton(
+            tooltip: 'Actualizar datos',
+            onPressed: _refreshing ? null : _refresh,
+            icon: _refreshing
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh),
+          ),
+        ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(16),
         children: [
           _infoCard(s),
           const SizedBox(height: 16),
-          _irrigationControlCard(),
+          _liveReadingCard(s),
           if (widget.crop != null) ...[
             const SizedBox(height: 16),
             _cropCard(widget.crop!),
           ],
           const SizedBox(height: 16),
-          Text('Sondas del sector (${widget.devices.length})',
+          Text('Sondas del sector (${_devices.length})',
               style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
-          if (widget.devices.isEmpty)
+          if (_devices.isEmpty)
             const Padding(
               padding: EdgeInsets.all(8),
               child: Text(
-                'Aún no hay sondas asignadas a este sector.',
+                'Sin sondas en la nube. Conecta tu nodo por Bluetooth para '
+                'ver su lectura real en la tarjeta azul de arriba.',
                 style: TextStyle(color: Colors.grey),
               ),
             )
           else
-            for (final d in widget.devices) _deviceCard(d, suffix),
+            for (final d in _devices) _deviceCard(d, suffix),
           const SizedBox(height: 16),
-          if (widget.devices.length > 1) ...[
+          if (_devices.length > 1) ...[
             Row(
               children: [
                 Expanded(
@@ -305,9 +215,9 @@ class _SectorDetailScreenState extends State<SectorDetailScreen> {
                   Colors.brown,
                 ];
                 final series = <MetricSeries>[
-                  for (var i = 0; i < widget.devices.length; i++)
+                  for (var i = 0; i < _devices.length; i++)
                     MetricSeries(
-                      label: widget.devices[i].name,
+                      label: _devices[i].name,
                       color: colors[i % colors.length],
                       points: [
                         for (final r in all)
@@ -344,6 +254,7 @@ class _SectorDetailScreenState extends State<SectorDetailScreen> {
             ),
           ],
         ],
+        ),
       ),
     );
   }
@@ -403,6 +314,101 @@ class _SectorDetailScreenState extends State<SectorDetailScreen> {
         ),
       ),
     );
+  }
+
+  Widget _liveReadingCard(Sector s) {
+    return ValueListenableBuilder<Reading?>(
+      valueListenable: BleLiveStore.instance.live,
+      builder: (context, live, _) {
+        final isAssigned =
+            live != null && s.number == BleLiveStore.instance.assignedSectorNumber;
+        if (!isAssigned) return const SizedBox.shrink();
+        final deviceName = BleLiveStore.instance.deviceName.value;
+        final depthEntries = live.humidityByDepth.entries.toList()
+          ..sort((a, b) => a.key.compareTo(b.key));
+        return Card(
+          color: Colors.blue.shade50,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.bluetooth, color: Colors.blue),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Humedad en vivo · ${s.name}',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                    Icon(Icons.sensors, color: Colors.blue.shade700),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      '${live.humidity.toStringAsFixed(1)}%',
+                      style: const TextStyle(
+                        fontSize: 40,
+                        height: 1,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Lectura del nodo (${deviceName ?? 'Bluetooth'}) '
+                        'asignada a este sector en el banco de pruebas.',
+                        style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                    ),
+                  ],
+                ),
+                if (depthEntries.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Perfil por profundidad:',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final e in depthEntries)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor: Colors.blue.shade100,
+                          label: Text(
+                              '${e.key} cm: ${e.value.toStringAsFixed(1)}%'),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Text(
+                  'Última lectura: ${_formatAge(live.timestamp)}',
+                  style: const TextStyle(fontSize: 11, color: Colors.grey),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  static String _formatAge(DateTime ts) {
+    final diff = DateTime.now().difference(ts.toLocal());
+    if (diff.inSeconds < 10) return 'hace instantes';
+    if (diff.inMinutes < 1) return 'hace ${diff.inSeconds}s';
+    if (diff.inHours < 1) return 'hace ${diff.inMinutes} min';
+    if (diff.inDays < 1) return 'hace ${diff.inHours} h';
+    return 'hace ${diff.inDays} d';
   }
 
   Widget _cropCard(Crop crop) {

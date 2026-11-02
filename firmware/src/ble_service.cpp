@@ -36,6 +36,7 @@ static bool bleStarted = false;
 static size_t histCursor = 0;
 static SensorReading latest = {};
 static char autonomyBuf[32];
+static unsigned long lastAdvRestart = 0;
 
 static void updateAutonomyText() {
   Settings &s = settings();
@@ -50,6 +51,7 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *server) override {
     clientConnected = true;
     histCursor = 0;
+    readingsHistoryReset();
     Serial.println("[BLE] Cliente conectado");
   }
   void onDisconnect(BLEServer *server) override {
@@ -183,11 +185,19 @@ class ValveCallbacks : public BLECharacteristicCallbacks {
 
 class HistNextCallbacks : public BLECharacteristicCallbacks {
   void onRead(BLECharacteristic *chr) override {
-    static char buf[1536];
-    size_t n = readingsSerializeChunk(histCursor, buf, sizeof(buf));
-    if (n > 2) {
+    // Una respuesta GATT Read entrega como máximo un paquete de MTU. El MTU
+    // por defecto del stack BLE es 23, pero Android negocia hasta ~517; el
+    // valor del characteristic no puede exceder ~512 bytes o setValue falla
+    // y el nodo responde vacío (o el host recibe truncado).
+    static char buf[512];
+    size_t emitted = 0;
+    size_t n = readingsSerializeChunk(histCursor, buf, sizeof(buf), &emitted);
+    if (emitted > 0 && n > 2) {
       chr->setValue((uint8_t *)buf, n);
-      histCursor += HISTORY_CHUNK_RECORDS;
+      // Avanza por el numero REAL de registros emitidos, no por el banner:
+      // si el buffer solo alcanza para ~2 lineas (cada una ~180 B), no se
+      // saltan lecturas entre chunk y chunk.
+      histCursor += emitted;
     } else {
       histCursor = 0;
       chr->setValue((uint8_t *)"", 0);
@@ -260,14 +270,33 @@ void bleDeinit() {
 }
 
 void bleProcess() {
+  // Mantiene el advertising vivo: el stack BLE del ESP32 detiene el anuncio
+  // tras un tiempo o cuando el celular termina de escanear. Se re-anuncia
+  // periódicamente siempre que no haya un cliente conectado, para que el
+  // dispositivo siempre sea visible.
+  if (!bleStarted || clientConnected) return;
+  if (millis() - lastAdvRestart >= BLE_ADV_WINDOW_MS / 2) {
+    lastAdvRestart = millis();
+    BLEDevice::getAdvertising()->stop();
+    BLEDevice::getAdvertising()->start();
+  }
 }
 
 void bleSetLatestReading(const SensorReading &reading) {
   latest = reading;
-  char buf[128];
+  JsonDocument doc;
+  doc["h"] = reading.humidityPercent;
   float st = isnan(reading.soilTempC) ? -127.0f : reading.soilTempC;
-  snprintf(buf, sizeof(buf), "{\"h\":%.1f,\"st\":%.1f,\"bV\":%.2f,\"ts\":%lu}",
-           reading.humidityPercent, st, reading.batteryVoltage, (unsigned long)reading.timestampSec);
+  doc["st"] = st;
+  doc["bV"] = reading.batteryVoltage;
+  doc["ts"] = (unsigned long)reading.timestampSec;
+  JsonObject prof = doc["humidityByDepth"].to<JsonObject>();
+  for (uint8_t i = 0; i < SOIL_PROFILE_COUNT; i++) {
+    if (isnan(reading.humidityByDepth[i])) continue;
+    prof[String(reading.depthCm[i])] = reading.humidityByDepth[i];
+  }
+  char buf[256];
+  serializeJson(doc, buf, sizeof(buf));
   if (liveChr) liveChr->setValue(buf);
   snprintf(buf, sizeof(buf), "%.2fV (%.0f%%)", reading.batteryVoltage, reading.batteryLevel01 * 100.0f);
   if (batteryChr) batteryChr->setValue(buf);

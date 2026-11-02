@@ -4,7 +4,8 @@ import 'package:medidor_humedad/services/app_firebase.dart';
 import 'package:medidor_humedad/services/app_settings.dart';
 import 'package:medidor_humedad/services/auth_service.dart';
 import 'package:medidor_humedad/services/ble_device_service.dart';
-import 'package:medidor_humedad/services/demo_device_service.dart';
+import 'package:medidor_humedad/services/ble_live_store.dart';
+import 'package:medidor_humedad/services/device_prefs.dart';
 import 'package:medidor_humedad/services/device_service.dart';
 import 'package:medidor_humedad/services/push_notifications.dart';
 import 'package:medidor_humedad/widgets/smart_dashboard.dart';
@@ -19,11 +20,10 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  bool _demoMode = true;
   bool _scanning = false;
   List<DiscoveredDevice> _devices = [];
   int _dashboardVersion = 0;
-  DeviceService _service = DemoDeviceService();
+  final DeviceService _service = BleDeviceService();
 
   @override
   void initState() {
@@ -32,8 +32,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (AppFirebase.configured && uid != null) {
       PushService.instance.init(uid);
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _discover();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await DevicePrefs.instance.load();
+      await BleLiveStore.instance.loadPersisted();
+      if (mounted) _discover();
       _loadCloud();
     });
   }
@@ -65,13 +67,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _onModeChanged(bool demo) {
-    setState(() {
-      _demoMode = demo;
-      _service = demo ? DemoDeviceService() : BleDeviceService();
-    });
-    _discover();
-  }
+  
 
   /// Pull-to-refresh: re-descubre dispositivos cercanos y recarga el
   /// dashboard en la nube (campos, cultivos, sondas e historial).
@@ -81,31 +77,22 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openDevice(DiscoveredDevice device) async {
-    final isBle = _service.isDemo == false;
     if (!mounted) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        icon: Icon(
-          isBle ? Icons.bluetooth : Icons.phone_android,
-          color: isBle ? Colors.blue : Colors.grey,
-          size: 40,
-        ),
+        icon: const Icon(Icons.bluetooth, color: Colors.blue, size: 40),
         title: Text(device.name),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              isBle
-                  ? '¿Conectar a este dispositivo por Bluetooth?'
-                  : '¿Entrar en modo demo (sin hardware real)?',
-            ),
+            const Text('¿Conectar a este dispositivo por Bluetooth?'),
             const SizedBox(height: 8),
             Text(
               'ID: ${device.id}',
               style: const TextStyle(fontSize: 12, color: Colors.grey),
             ),
-            if (isBle && device.rssi != 0)
+            if (device.rssi != 0)
               Text(
                 'Señal: ${device.rssi} dBm',
                 style: const TextStyle(fontSize: 12, color: Colors.grey),
@@ -119,7 +106,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(context).pop(true),
-            child: Text(isBle ? 'Conectar' : 'Iniciar demo'),
+            child: const Text('Conectar'),
           ),
         ],
       ),
@@ -131,7 +118,19 @@ class _HomeScreenState extends State<HomeScreen> {
         builder: (_) => DeviceDetailScreen(service: _service, device: device),
       ),
     );
+    if (!mounted) return;
+    setState(() => _devices = _filterPreferred(_devices));
     _loadCloud();
+  }
+
+  /// Filtra la lista visible al nodo vinculado (si existe). Mantiene en
+  /// pantalla solo el medidor correcto sin necesidad de reescannear.
+  List<DiscoveredDevice> _filterPreferred(List<DiscoveredDevice> devices) {
+    final mac = DevicePrefs.instance.preferredBtMac;
+    if (mac == null || mac.isEmpty) return devices;
+    return devices
+        .where((d) => d.id.toUpperCase() == mac.toUpperCase())
+        .toList();
   }
 
   void _onLogout() {
@@ -200,12 +199,6 @@ class _HomeScreenState extends State<HomeScreen> {
               );
             },
           ),
-          SwitchListTile(
-            title: const Text('Modo demo (sin hardware)'),
-            subtitle: const Text('Simula un nodo para probar la app'),
-            value: _demoMode,
-            onChanged: _onModeChanged,
-          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
             child: FilledButton.icon(
@@ -217,22 +210,49 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.bluetooth_searching),
-              label: Text(_demoMode ? 'Recargar demo' : 'Buscar dispositivos'),
+              label: const Text('Buscar dispositivos'),
             ),
           ),
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
             child: Text(
-              'Cercanos (BLE / demo)',
+              'Cercanos (Bluetooth)',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             ),
           ),
           if (_devices.isEmpty && !_scanning)
-            const Padding(
-              padding: EdgeInsets.all(16),
+            Padding(
+              padding: const EdgeInsets.all(16),
               child: Text(
-                'No se encontraron dispositivos cercanos',
-                style: TextStyle(color: Colors.grey),
+                DevicePrefs.instance.hasPreferred
+                    ? 'Tu nodo no aparece: ¿está encendido y cerca?'
+                    : 'No se encontraron dispositivos cercanos',
+                style: const TextStyle(color: Colors.grey),
+              ),
+            ),
+          if (DevicePrefs.instance.hasPreferred)
+            Card(
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              color: Colors.blue.shade50,
+              child: ListTile(
+                dense: true,
+                leading: const Icon(Icons.link, color: Colors.blue, size: 20),
+                title: const Text(
+                  'Solo muestro tu nodo vinculado',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                ),
+                subtitle: Text(
+                  DevicePrefs.instance.preferredBtName ??
+                      DevicePrefs.instance.preferredBtMac!,
+                  style: const TextStyle(fontSize: 12),
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    await DevicePrefs.instance.clear();
+                    _discover();
+                  },
+                  child: const Text('Cambiar nodo'),
+                ),
               ),
             ),
           for (final device in _devices) _deviceCard(device),

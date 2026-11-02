@@ -1,9 +1,62 @@
 #pragma once
 
-#define PIN_SOIL_SENSOR 34
-#define PIN_BATTERY_ADC 35
+// Perfil de humedad por profundidad: N sensores capacitivos HW-390, cada uno
+// en su propio canal ADC1 (independientes, sin multiplexor). La profundidad de
+// cada sensor (cm) queda en SOIL_DEPTHS[i]. Algunos físicamente pueden quedar
+// a medio camino; los centros usados son 10..60 cm (cada 10).
+#define SOIL_PROFILE_COUNT 6
+#define SOIL_PIN_0 32
+#define SOIL_PIN_1 33
+#define SOIL_PIN_2 34
+#define SOIL_PIN_3 35
+#define SOIL_PIN_4 36
+#define SOIL_PIN_5 39
+
+// Alimentación conmutada de los sensores HW-390: el VCC va a este GPIO (NO al
+// 3V3 fijo). El firmware lo enciende solo el instante de leer y lo apaga
+// después. Así un sensor conectado no tumba la alimentación en el arranque
+// (evita el bootloop/brownout) y ahorra batería entre ciclos.
+#define SOIL_PWR_PIN 4
+
+// Profundidades (cm) de cada sensor, en el mismo orden que los pines.
+#define SOIL_DEPTH_0 10
+#define SOIL_DEPTH_1 20
+#define SOIL_DEPTH_2 30
+#define SOIL_DEPTH_3 40
+#define SOIL_DEPTH_4 50
+#define SOIL_DEPTH_5 60
+
+// Calibración EN SECO (ADC alto, suelo sin agua) por sensor. La lectura cruda
+// se interpola linealmente SECO..HUMEDO a 0..100 % de humedad. Valores por
+// defecto razonables; calibrar en terreno y ajustar aquí o vía app.
+#define SOIL_CAL_SECO_0 3200.0f
+#define SOIL_CAL_SECO_1 2400.0f
+#define SOIL_CAL_SECO_2 2400.0f
+#define SOIL_CAL_SECO_3 2400.0f
+#define SOIL_CAL_SECO_4 2400.0f
+#define SOIL_CAL_SECO_5 2400.0f
+#define SOIL_CAL_HUMEDO_0 900.0f
+#define SOIL_CAL_HUMEDO_1 1200.0f
+#define SOIL_CAL_HUMEDO_2 1200.0f
+#define SOIL_CAL_HUMEDO_3 1200.0f
+#define SOIL_CAL_HUMEDO_4 1200.0f
+#define SOIL_CAL_HUMEDO_5 1200.0f
+
+// Detección de sensor no conectado: un pin flotante lee inestable. Si dos
+// muestras separadas por 5 ms difieren más que esto, se excluye del promedio.
+#define SOIL_FLOAT_THRESHOLD 80
+
+// ADC mínimo para considerar que un sensor entrega señal. Un pin sin sensor
+// alimentado queda "en 0" aunque sea estable; un HW-390 en agua lee ~850.
+#define SOIL_ZERO_ADC 200
+
+// Batería en ADC2 (GPIO13): estable porque el nodo opera solo LTE+BLE (sin
+// WiFi en el mismo momento que se lee el ADC; el ciclo nube no coincide).
+#define PIN_BATTERY_ADC 13
 #define PIN_SOIL_TEMP 27
-#define PIN_LTE_PWR 25
+#define PIN_LTE_PWR 25   // PWRKEY del A7670 (pulso activo-bajo)
+#define PIN_LTE_TX 17    // ESP32 TX2 -> A7670 RXD
+#define PIN_LTE_RX 16    // ESP32 RX2 <- A7670 TXD
 #define PIN_VALVE_RELAY 26
 
 #define BATTERY_REF_VOLTAGE 3.3f
@@ -25,8 +78,17 @@
 #define ACTIVE_MAH_PER_CYCLE 2.1f
 
 #define HISTORY_DIR "/history"
-#define HISTORY_MAX_FILES 30
+// Máximo de archivos diarios conservados. La partición de archivos es 192 KB
+// (partitions_ota.csv), así que el presupuesto total no debe pasarse:
+// 2 archivos × 45 KB = 90 KB < 192 KB (margen para metadatos y espacio libre).
+#define HISTORY_MAX_FILES 2
 #define HISTORY_CHUNK_RECORDS 20
+// Tamaño máximo por archivo diario. Evita que el historial llene la partición
+// LittleFS (modo banco escribe cada 10 min ≈ 26 KB/día; en detalle siempre se
+// recicla antes del límite). Al superarlo se recicla.
+// OJO: debe quedar muy por debajo del tamaño de la partición (0x30000: 192 KB),
+// si no, la escritura revienta en lfs_alloc (IntegerDivideByZero) al llenarse.
+#define HISTORY_FILE_MAX_BYTES 45000
 
 // Backfill: reenvía a la nube las lecturas acumuladas en LittleFS que no se
 // pudieron publicar. BACKFILL_BUDGET_MS limita cuánto tiempo puede alargarse

@@ -93,7 +93,12 @@ class DemoNodoConnection implements NodoConnection {
   Future<int> readHistoryCount() async => _history.length;
 
   @override
-  Future<List<Reading>> readHistory() async => List.of(_history);
+  Future<List<Reading>> readHistory({
+    void Function(int received)? onProgress,
+  }) async {
+    onProgress?.call(_history.length);
+    return List.of(_history);
+  }
 
   @override
   Future<ConnectionStatus?> readConnectionStatus() async {
