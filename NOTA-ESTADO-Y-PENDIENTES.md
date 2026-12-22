@@ -1,6 +1,6 @@
 # NOTA DE ESTADO — leer antes de continuar
 
-_Escrita el 2026-08-22 desde el PC de lalo (el que tiene el ESP32 conectado por USB)._
+_Escrita el 2026-08-22 desde el PC de desarrollo (el que tiene el ESP32 conectado por USB)._
 _Sirve para retomar el trabajo desde cualquier máquina._
 
 ---
@@ -42,22 +42,22 @@ Era la prueba pendiente del usuario (relé en GPIO26 + GND + 5V, bomba en COM/NO
 
 ## Pendientes (en orden sugerido)
 
-1. **Reflashear el nodo** (con USB, puerto COM3 en el PC de lalo):
+1. **Reflashear el nodo** (con USB, puerto COM3 en el PC de desarrollo):
    ```
    pio run -e esp32dev_ota -t upload --upload-port COM3
    ```
-   (PIO: `C:\Users\lalo\AppData\Local\Programs\Python\Python312\Scripts\pio.exe`)
+   (PIO: `%LOCALAPPDATA%\Programs\Python\Python312\Scripts\pio.exe`)
 2. **Configurar WiFi desde la app**: Ajustes → Configurar WiFi del nodo → elegir
    "MedidorHumedad" → red de la oficina → vincular a **Medidor Humedad Demo**.
    Verificar en serie que imprime `[WIFI] Credenciales guardadas` y `[NVS] deviceId = demo-001`.
 3. **Probar extremo a extremo**: nodo publica lecturas a demo-001 → el relé debe activarse
    (valveState ON sigue en la nube). Cortar con el switch de Riego manual o escribir OFF.
 4. **Recompilar apps y desplegar** (los binarios actuales no tienen lo de hoy):
-   - APK: `flutter build apk --release` → instalar en celu (adb `-s 101aa0c2`; si falla por
+   - APK: `flutter build apk --release` → instalar en el celular de pruebas (si falla por
      firma, desinstalar antes) → subir a release v1.0 con `--clobber` en
      `lalolpp/medidor-humedad-apk` como `medidor-humedad.apk`
    - Windows: `flutter build windows --release` → copiar `build\windows\x64\runner\Release\*`
-     a `C:\Users\lalo\Documents\medidor-humedad-windows`
+     a `C:\Users\<usuario>\Documents\medidor-humedad-windows`
    - Actualizar también `D:\medidor-humedad-windows.zip` del pendrive (está viejo)
 5. **Features en cola (pedidos por el usuario, aún no hechos)**:
    - Interruptor en Ajustes para activar/desactivar **notificaciones** (y quitar las alarmas

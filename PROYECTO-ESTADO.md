@@ -36,10 +36,10 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 - **Pendiente de verificar**: `flutter analyze`, `pio run` y builds. No se ejecutaron en esta
   sesión porque el entorno no tiene Flutter ni PlatformIO instalados.
 
-## Sesión 2026-08-22 (PC de lalo) — BLE real probado ✅
+## Sesión 2026-08-22 (PC de desarrollo) — BLE real probado ✅
 
 - **Conexión BLE real app↔nodo verificada**: celular Android ↔ ESP32 DevKit V1 (CP2102,
-  COM3, MAC `b0:3f:d3:5c:51:1c`). El nodo anuncia "MedidorHumedad", la app lo encuentra,
+  COM3). El nodo anuncia "MedidorHumedad", la app lo encuentra,
   diálogo de confirmación, badge verde "Conectado por Bluetooth" con ID.
 - **Driver CP210x instalado** (el chip del DevKit es CP2102, no CH340).
 - **Nodo despierto mientras hay USB**: si la batería lee ≥4,15 V (USB puesto) no entra
@@ -56,7 +56,7 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 - **Sección "Cercanos" subida** en Home: ahora aparece antes que "Mi campo".
 - Nodo reflasheado con `esp32dev_ota` (particiones OTA) — borró NVS: reconfigurar WiFi
   e ID desde la app (Ajustes → Configurar WiFi del nodo).
-- APK debug instalada en celu (`cl.riego.medidor_humedad`, adb `-s 101aa0c2`) con todo lo anterior.
+- APK debug instalada en el celular de pruebas (`cl.riego.medidor_humedad`) con todo lo anterior.
 
 ## Sesión 2026-08-22 (tarde) — Config WiFi desde la app FUNCIONAL ✅
 
@@ -76,8 +76,8 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 - **Logs de diagnóstico firmware**: `[NVS] wifiSsid/deviceId` al boot,
   `[CLOUD] habilitado…`, `[NET] conectando a 'ssid'… / WiFi OK IP/RSSI /
   WiFi FAIL status`. Imprescindibles para depurar sin adivinar.
-- **Vinculación correcta**: el nodo quedó con `deviceId = B0:3F:D3:5C:51:1E`
-  (su MAC), que ES el doc ID del dispositivo "MedidorHumedad" del usuario en
+- **Vinculación correcta**: el nodo quedó con `deviceId` igual a su propia MAC,
+  que ES el doc ID del dispositivo "MedidorHumedad" del usuario en
   Firestore (creado por claim previo). Ojo: el desplegable lista TODOS los
   dispositivos propios (MedidorHumedad=MAC, TY=otra MAC, Medidor Humedad
   Demo=demo-001); elegir bien a cuál vincular.
@@ -152,7 +152,7 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 - Firestore en modo producción; reglas en `firestore.rules` **desplegadas** (users, devices,
   readings, config, fields, sectors, crops, alerts; compartir por email con roles).
 - RTDB creada con `database.rules.json` (respaldo).
-- `edo.electric@gmail.com` con `rol: admin`.
+- La cuenta administradora tiene `rol: admin` en Firestore (ver Firebase Console).
 - **Fingerprints de firma registrados** (Management API) para la app
   `1:270536769377:android:d7021f9bc93066704a0f20` (`cl.riego.medidor_humedad`):
   SHA-1 `146518c4779b736653ba0ab52c361e158068bb6d` y SHA-256
@@ -185,8 +185,8 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 - **Dashboard "Mi campo"**: diseño real del predio con 8 sectores (manzanos gotero 4.17 L/h,
   kiwis microaspersión 27 L/h), áreas, estado por sector (requiere riego/OK), clima
   Open-Meteo por campo (alertas de lluvia ≥50%).
-- **Seed del diseño**: botón "Cargar diseño de mi campo" crea el campo "Nicolini 2"
-  (8 sectores) + perfiles Manzano/Kiwi.
+- **Seed del diseño**: botón "Cargar diseño de mi campo" crea el campo de ejemplo (8 sectores)
+  + perfiles Manzano/Kiwi.
 - Sector → ficha técnica (área, emisores, caudal, presión, N° líneas) + sondas + comparativa 24 h.
 - Detalle de sonda: humedad/temp históricas, **gráfico de cruce temp-vs-humedad (doble eje)**,
   **índice de infiltración/drenaje**, export **CSV** (compartir archivo), **intervalo de
@@ -261,13 +261,13 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 
 ### 0. Inmediato (tras reflasheo con particiones OTA)
 - [x] Configurar WiFi desde la app — ✅ hecho y verificado (ver sesión de la tarde).
-      El nodo quedó vinculado al dispositivo "MedidorHumedad" (`B0:3F:D3:5C:51:1E`).
+      El nodo quedó vinculado al dispositivo "MedidorHumedad" (deviceId = su MAC).
 - [x] Riego falso en banco probado — ✅ relé acciona con `valveState=ON` desde
       "Riego manual" de la app y el nuevo botón por sector. Se detecta OFF en ≤60 s.
       ⚠️ **PENDIENTE CRÍTICO**: `VALVE_MIN_BATTERY` quedó en `0.0` para poder probar
       sin batería. RESTAURAR A `0.10` en `config.h` antes de usar con batería real.
 - [ ] Recompilar y desplegar: APK release + Windows release + release v1.0 GitHub
-      (`lalolpp/medidor-humedad-apk`, `--clobber`) + actualizar pendrive `D:\medidor-humedad-windows.zip`.
+      (`lalolpp/medidor-humedad-apk`, `--clobber`) + actualizar el zip de Windows del pendrive.
       Nota: build Windows falla por rutas >260 car.; usar junction corta (`C:\mh`) ya creada.
 - [x] Incidente de cuota Firestore (2026-08-22): el nodo crash-loopiaba durante el
       riego (BLE+TLS agotaban RAM) republicando lecturas cada ~100 s, y la app
