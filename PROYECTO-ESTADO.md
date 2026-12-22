@@ -1,6 +1,6 @@
 # Estado del proyecto — Medidor de Humedad
 
-Actualizado: 2026-08-22
+Actualizado: 2026-11-13
 
 ## Etapa actual: ✅ Prototipo funcional — app + firmware + nube operativos
 
@@ -9,6 +9,32 @@ app Flutter existen, compilan y corren. La integración con el **proyecto Fireba
 `medidor-de-humedad`** está **completa**: Auth (email/Google), Firestore (reglas
 desplegadas), firmware publicando telemetría por Firestore REST con ID token,
 dashboard con el diseño real del campo (8 sectores de riego) y APK release generado.
+
+## Sesión 2026-11-01 — LTE, perfil de suelo de 6 sensores y reloj (commit `26737e3` en `main`)
+
+- **Enlace LTE/celular (A7670 Cat1)**: firmware con driver AT (`src/lte.cpp`) y publicación a
+  Firestore por LTE (`src/lte_cloud.cpp`). El HTTPS corre dentro del módem (servicio SSL).
+  Pines: PWRKEY GPIO25, TX2 GPIO17, RX2 GPIO16. WiFi sigue como transporte principal y LTE
+  como respaldo. Guía de prueba en banco: `docs/GUIA_PRUEBA_BANCO_LTE.md`.
+- **Nodo preferido**: la app recuerda el nodo elegido (`ble_connection_manager`,
+  `ble_live_store`, `device_prefs`) y guarda lecturas en caché local (`device_history_cache`).
+- **Calibración de reloj**: las lecturas se pueden desplazar en el tiempo para corregir el
+  desfase del reloj del nodo (`Reading.shifted(offset)`).
+- **Perfil de humedad por profundidad**: 6 sensores capacitivos HW-390 en ADC1 (GPIO 32, 33,
+  34, 35, 36 y 39), a 10–60 cm cada 10 cm, con alimentación conmutada en GPIO4 y calibración
+  seco/húmedo por sensor (`SOIL_CAL_*`). Se publica como `soilProfile` (`profile_payload.h`)
+  y la app lo grafica en el detalle del dispositivo (`SoilProfileChart`).
+- **Almacenamiento de lecturas**: el nodo guarda lecturas en LittleFS (hasta 2 archivos de
+  45 KB) y las reenvía a la nube al reconectar (backfill en lotes de 100).
+- **Firmware v1.4.0**. Documentación nueva: `ESQUEMA_6_SENSORES.md`, `ESQUEMA_ARMADO.md`,
+  `PLANO_CONEXXION_LTE.md`, `TOPOLOGIA_ELECTRICA.md`, `GUIA_PRUEBA_BANCO_LTE.md` y los
+  prompts de generación de esquemas. Se renovaron los iconos de la app (Android y Windows).
+- **Rama `feat/soil-profile-100cm` fusionada en `main`** (13-11-2026): sus 5 commits ya
+  están integrados. Se conservaron las versiones más nuevas de `main` en `reading.dart`,
+  `cloud_device_detail_screen.dart` y `soil_profile_chart.dart`. `docs/soil-profile-payload.md`
+  quedó en UTF-8 (antes estaba en UTF-16 y git lo trataba como binario).
+- **Pendiente de verificar**: `flutter analyze`, `pio run` y builds. No se ejecutaron en esta
+  sesión porque el entorno no tiene Flutter ni PlatformIO instalados.
 
 ## Sesión 2026-08-22 (PC de lalo) — BLE real probado ✅
 
@@ -276,9 +302,11 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
       y verificar cierre/apertura ante comando de la app; confirmar si el relé va en el nodo
       o hay módulo de 8 salidas por sector (en ese caso ajustar `valve.cpp` a 8 pines).
 
-### 4. Integración LTE A7670E — *OpenCode* (pendiente grande)
-- [ ] `cloud.cpp` hoy usa WiFi. Falta integrar el módulo **A7670E** (pin `PIN_LTE_PWR`)
-      y publicar por LTE con SIM.
+### 4. Integración LTE A7670E — *OpenCode* — ✅ firmware listo, falta prueba en hardware
+- [x] Firmware: driver AT (`lte.cpp`), publicación a Firestore por LTE (`lte_cloud.cpp`) y
+      guía de banco (`docs/GUIA_PRUEBA_BANCO_LTE.md`). Integrado en `main` (`26737e3`).
+- [ ] Probar en banco con el módulo real y la SIM (seguir `docs/GUIA_PRUEBA_BANCO_LTE.md`).
+- [ ] Definir el APN de la SIM si el operador lo exige (`-DLTE_APN="..."`).
 
 ### 5. OTA en terreno — *OpenCode*
 - [ ] Flashear UNA vez por USB el env `esp32dev_ota` (esquema de particiones con 2 slots).
@@ -294,7 +322,7 @@ dashboard con el diseño real del campo (8 sectores de riego) y APK release gene
 ### 8. Features en cola (pedidos por el usuario)
 - [ ] Interruptor en Ajustes para activar/desactivar notificaciones.
 - [ ] Datos demo extensos (14 días) para el gráfico "Evolución de humedad promedio" del Sector 1.
-- [ ] Borrar rama remota `feat/soil-profile-100cm` (ya integrada).
+- [ ] Borrar rama remota `feat/soil-profile-100cm` (ya fusionada en `main` el 2026-11-13; falta borrarla en GitHub).
 
 ### 9. Verificación final
 - [ ] `pio run` y `flutter analyze`/`flutter test`/`flutter build` antes de cada release.
