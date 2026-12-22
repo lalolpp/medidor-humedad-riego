@@ -2,6 +2,8 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:medidor_humedad/models/reading.dart';
 
+/// Perfil instantáneo de una sonda de 100 cm con diez sensores capacitivos.
+/// La profundidad aumenta hacia abajo; los rangos son configurables por cultivo.
 class SoilProfileChart extends StatelessWidget {
   final Reading reading;
   final double irrigateBelow;

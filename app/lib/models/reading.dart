@@ -53,6 +53,15 @@ class Reading {
         'rssi': rssi,
       };
 
+  /// Acepta el formato anterior de un sensor y el nuevo perfil de 100 cm:
+  ///
+  /// {
+  ///   "ts": "2026-08-19T14:30:00Z",
+  ///   "humidityByDepth": {"10": 34.1, ..., "100": 42.0},
+  ///   "temperature30C": 18.2,
+  ///   "temperature70C": 16.7,
+  ///   "batteryPercent": 72
+  /// }
   factory Reading.fromJsonMap(Map<String, dynamic> json) {
     final profile = _profileFrom(json);
     final primaryHumidity = _number(json['h'] ?? json['humidity']);
@@ -134,6 +143,7 @@ class Reading {
       }
     }
 
+    // Compatibilidad con payload plano: h10, h20 ... h100.
     for (var depth = 10; depth <= 100; depth += 10) {
       final humidity = _number(
         json['h$depth'] ?? json['humidity$depth'] ?? json['hs$depth'],
